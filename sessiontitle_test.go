@@ -20,6 +20,9 @@ func TestScanTranscript(t *testing.T) {
 	if got.Cwd != "/home/u/wt/shop/fix-ESHOP-1" {
 		t.Errorf("cwd = %q, want the first one recorded", got.Cwd)
 	}
+	if strings.Join(got.Dirs, ",") != "/home/u/wt/shop/fix-ESHOP-1,/home/u/elsewhere" {
+		t.Errorf("dirs = %q, want both, first seen first", got.Dirs)
+	}
 	if got.Branch != "fix/ESHOP-1" {
 		t.Errorf("branch = %q", got.Branch)
 	}
@@ -61,17 +64,31 @@ func TestPromptFromBlocks(t *testing.T) {
 	}
 }
 
-func TestJSONStringAfter(t *testing.T) {
-	line := []byte(`{"cwd":"/tmp/a \"quoted\" dir\\x","gitBranch":"main"}`)
-	if got, ok := jsonStringAfter(line, cwdKey); !ok || got != `/tmp/a "quoted" dir\x` {
-		t.Errorf("cwd = %q, %v", got, ok)
+// TestScanTranscriptDirs: every top-level cwd, deduplicated in order of
+// first appearance; a cwd nested in a tool input or inside a message body
+// does not count; escapes are decoded.
+func TestScanTranscriptDirs(t *testing.T) {
+	in := `{"parentUuid":null,"cwd":"/a","gitBranch":"main","message":{"content":"hi"}}` + "\n" +
+		`{"parentUuid":"1","message":{"content":[{"type":"tool_use","input":{"cwd":"/nested"}}]},"cwd":"/a"}` + "\n" +
+		`{"parentUuid":"2","message":{"content":"\"cwd\":\"/fake\""},"cwd":"/b"}` + "\n" +
+		`{"parentUuid":"3","cwd":"/a"}` + "\n" +
+		`{"type":"api-request","cwd":"/skipped"}` + "\n" +
+		`{"parentUuid":"4","cwd":"/tmp/a \"quoted\" dir\\x"}` + "\n"
+	got := scanTranscript(strings.NewReader(in))
+	if got.Cwd != "/a" || got.Branch != "main" {
+		t.Errorf("cwd = %q, branch = %q", got.Cwd, got.Branch)
 	}
-	if _, ok := jsonStringAfter([]byte(`{"cwd":"unterminated`), cwdKey); ok {
-		t.Error("unterminated string decoded")
+	want := []string{"/a", "/b", `/tmp/a "quoted" dir\x`}
+	if strings.Join(got.Dirs, "|") != strings.Join(want, "|") {
+		t.Errorf("dirs = %q, want %q", got.Dirs, want)
 	}
-	// An escaped key inside a message body is not a key.
-	if _, ok := jsonStringAfter([]byte(`{"text":"\"cwd\":\"/fake\""}`), cwdKey); ok {
-		t.Error("matched a key inside a string")
+	// A nested cwd before the line's own: the line's own is the one taken.
+	first := `{"parentUuid":null,"message":{"content":[{"type":"tool_use","input":{"cwd":"/nested"}}]},"cwd":"/own","gitBranch":"b"}` + "\n"
+	if got := scanTranscript(strings.NewReader(first)); got.Cwd != "/own" || got.Branch != "b" || len(got.Dirs) != 1 {
+		t.Errorf("got %+v, want the top-level cwd only", got)
+	}
+	if got := scanTranscript(strings.NewReader(`{"cwd":"unterminated`)); got.Cwd != "" {
+		t.Errorf("an unterminated line gave cwd %q", got.Cwd)
 	}
 }
 

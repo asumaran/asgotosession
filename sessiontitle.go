@@ -1,8 +1,8 @@
 package main
 
 // What a Claude Code transcript says about its session: the directory it was
-// started in, its branch, its title (a custom title, else the latest ai
-// title) and the first prompt the user typed. A transcript is
+// started in and every other directory it worked in, its branch, its title (a
+// custom title, else the latest ai title) and the first prompt the user typed. A transcript is
 // <projects>/<project>/<session id>.jsonl, under ~/.claude/projects or
 // CLAUDE_PROJECTS_DIR.
 
@@ -26,18 +26,21 @@ func projectsDir() string {
 
 // scanned is what one pass over a transcript yields.
 type scanned struct {
-	Cwd    string `json:"cwd"`
-	Branch string `json:"branch,omitempty"`
-	Title  string `json:"title,omitempty"`
-	Prompt string `json:"prompt,omitempty"`
+	Cwd    string   `json:"cwd"`
+	Dirs   []string `json:"dirs,omitempty"` // every cwd recorded, first seen first; Dirs[0] == Cwd
+	Branch string   `json:"branch,omitempty"`
+	Title  string   `json:"title,omitempty"`
+	Prompt string   `json:"prompt,omitempty"`
 }
 
 var (
 	cwdKey      = []byte(`"cwd":"`)
-	branchKey   = []byte(`"gitBranch":"`)
 	aiTitlePre  = []byte(`{"type":"ai-title"`)
 	customPre   = []byte(`{"type":"custom-title"`)
 	userTypeKey = []byte(`"type":"user"`)
+	// Harness records that are never conversation and never carry the
+	// session's cwd: a fifth of the bytes of a long transcript.
+	skipPre = [][]byte{[]byte(`{"type":"api-request`), []byte(`{"type":"data-flow-records"`)}
 )
 
 const promptMaxRunes = 200
@@ -48,6 +51,7 @@ const promptMaxRunes = 200
 func scanTranscript(r io.Reader) scanned {
 	var out scanned
 	custom := false
+	seen := map[string]bool{}
 	br := bufio.NewReaderSize(r, 256*1024)
 	for {
 		line, err := br.ReadBytes('\n')
@@ -62,11 +66,15 @@ func scanTranscript(r io.Reader) scanned {
 				if t := titleOf(line); t != "" && !custom {
 					out.Title = t
 				}
+			case hasAnyPrefix(line, skipPre):
 			default:
-				if out.Cwd == "" {
-					if v, ok := jsonStringAfter(line, cwdKey); ok {
-						out.Cwd = v
-						out.Branch, _ = jsonStringAfter(line, branchKey)
+				if newCwdIn(line, seen) {
+					if cwd, branch := topCwd(line); cwd != "" && !seen[cwd] {
+						seen[cwd] = true
+						if out.Cwd == "" {
+							out.Cwd, out.Branch = cwd, branch
+						}
+						out.Dirs = append(out.Dirs, cwd)
 					}
 				}
 				if out.Prompt == "" && bytes.Contains(line, userTypeKey) {
@@ -78,6 +86,50 @@ func scanTranscript(r io.Reader) scanned {
 			return out
 		}
 	}
+}
+
+func hasAnyPrefix(line []byte, prefixes [][]byte) bool {
+	for _, p := range prefixes {
+		if bytes.HasPrefix(line, p) {
+			return true
+		}
+	}
+	return false
+}
+
+// newCwdIn reports whether the line holds a "cwd" key whose raw value is not
+// one of seen. Only the line's top-level cwd counts, and a tool input or an
+// attachment may nest another one, so a hit is only a candidate: topCwd
+// decides. Most lines repeat a known directory and are never decoded.
+func newCwdIn(line []byte, seen map[string]bool) bool {
+	for rest := line; ; {
+		i := bytes.Index(rest, cwdKey)
+		if i < 0 {
+			return false
+		}
+		rest = rest[i+len(cwdKey):]
+		j := bytes.IndexByte(rest, '"')
+		if j < 0 {
+			return false
+		}
+		// A value with escapes never equals a decoded one: the decoder says.
+		if !seen[string(rest[:j])] {
+			return true
+		}
+		rest = rest[j:]
+	}
+}
+
+// topCwd decodes the line's own cwd and branch.
+func topCwd(line []byte) (cwd, branch string) {
+	var v struct {
+		Cwd       string `json:"cwd"`
+		GitBranch string `json:"gitBranch"`
+	}
+	if json.Unmarshal(line, &v) != nil {
+		return "", ""
+	}
+	return v.Cwd, v.GitBranch
 }
 
 func titleOf(line []byte) string {
@@ -92,28 +144,6 @@ func titleOf(line []byte) string {
 		return oneLine(t.CustomTitle)
 	}
 	return oneLine(t.AiTitle)
-}
-
-// jsonStringAfter decodes the JSON string that follows key in line.
-func jsonStringAfter(line, key []byte) (string, bool) {
-	i := bytes.Index(line, key)
-	if i < 0 {
-		return "", false
-	}
-	start := i + len(key) - 1 // the opening quote
-	for j := start + 1; j < len(line); j++ {
-		switch line[j] {
-		case '\\':
-			j++
-		case '"':
-			var s string
-			if json.Unmarshal(line[start:j+1], &s) != nil {
-				return "", false
-			}
-			return s, true
-		}
-	}
-	return "", false
 }
 
 // message is the part of a transcript line the prompt and the preview need.
