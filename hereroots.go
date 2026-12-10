@@ -62,6 +62,9 @@ func hereRoots(dir string) hereScope {
 			continue // the main checkout itself, or a registration whose dir is gone
 		}
 		sc.roots = append(sc.roots, p)
+		if r, err := filepath.EvalSymlinks(p); err == nil && r != p {
+			sc.roots = append(sc.roots, r)
+		}
 		sc.worktrees++
 	}
 	return sc

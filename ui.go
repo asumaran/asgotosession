@@ -177,7 +177,9 @@ func newModel(sessions []*session, loadErr string, opts options) model {
 		height:   24,
 	}
 	if loadErr != "" && len(sessions) > 0 {
-		m.notice = loadErr // some account could not be read: say so while the rest lists
+		// Some account could not be read: say so at the foot while the rest
+		// lists, and leave the list's own reasons (no matches, the scope key).
+		m.notice, m.loadErr = loadErr, ""
 	}
 	if here {
 		m.workOutHere()
@@ -403,9 +405,10 @@ func (m *model) sessionLine(r sessionRow, selected bool, width int) string {
 		pathW, titleW = 0, max(8, titleW+pathW+1)
 	}
 	if acct != "" {
-		titleW -= len(acct) + 1
+		aw := lipgloss.Width(acct) + 1
+		titleW -= aw
 		if titleW < 24 { // no room for both: the preview names the account
-			titleW, acct = titleW+len(acct)+1, ""
+			titleW, acct = titleW+aw, ""
 		}
 	}
 	dir := tildePath(r.s.cwd, m.home)

@@ -144,6 +144,12 @@ func TestEmptyListSaysWhy(t *testing.T) {
 	if next, _ := q.Update(tea.WindowSizeMsg{Width: 120, Height: 24}); strings.TrimSpace(ansi.Strip(next.(model).listLines()[1])) != "" {
 		t.Error("with a query, the scope key is not offered")
 	}
+	// A load error with sessions from other accounts goes to the foot and
+	// leaves the list's reasons alone.
+	part := newModel(sessions, "cannot read b", options{dir: "/nowhere", here: true})
+	if part.notice != "cannot read b" || part.loadErr != "" {
+		t.Errorf("partial load error: notice %q, loadErr %q", part.notice, part.loadErr)
+	}
 	// A load error is the reason, with no key under it.
 	e := newModel(nil, "cannot read", options{dir: "/nowhere", here: true})
 	if next, _ := e.Update(tea.WindowSizeMsg{Width: 120, Height: 24}); strings.TrimSpace(ansi.Strip(next.(model).listLines()[1])) != "" {

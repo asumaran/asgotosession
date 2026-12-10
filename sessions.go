@@ -189,7 +189,14 @@ func loadSessions(accts []account, cachePath string) ([]*session, error) {
 		}
 		return a.file < b.file
 	})
-	return sessions, errors.Join(errs...)
+	if len(errs) > 0 {
+		msgs := make([]string, len(errs))
+		for i, e := range errs {
+			msgs[i] = e.Error()
+		}
+		return sessions, errors.New(strings.Join(msgs, "; ")) // one line: it goes in a row of the frame
+	}
+	return sessions, nil
 }
 
 // visibleSessions applies the two list modes: all also lists sessions whose
