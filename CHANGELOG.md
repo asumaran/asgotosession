@@ -1,3 +1,7 @@
+## v0.15.1 (2026-12-10)
+
+* fix(resume): open a worktree with no space under its repo in herdr (890d8af)
+
 ## v0.15.0 (2026-12-10)
 
 * fix(search): one index validity rule, bounded preview reads, scope round trips (ea42191)
