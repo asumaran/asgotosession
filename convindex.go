@@ -13,8 +13,9 @@ package main
 //	<line offset><TAB><block ordinal><TAB><kind><TAB><text>
 //	...
 //
-// The header names the transcript and the mtime and size it was built from;
-// the index is valid while both still match. A record is one block of a
+// The header names the transcript and the mtime and size it was built from
+// (indexHead); indexUsable is the one rule for when it may answer for the
+// transcript, in the build and in the load. A record is one block of a
 // message: its line's byte offset in the transcript, the block's position in
 // that line's content, its kind (u: typed by the user, a: written by the
 // assistant, t: a tool call or result) and its text on one line. A tool block
@@ -64,8 +65,65 @@ func indexPath(dir, file string) string {
 	return filepath.Join(dir, hex.EncodeToString(sum[:16])+".idx")
 }
 
-func indexHeader(file string, mtime, size int64) string {
-	return indexVersion + "\t" + strconv.FormatInt(mtime, 10) + "\t" + strconv.FormatInt(size, 10) + "\t" + file + "\n"
+// indexHead is an index file's header: the transcript and the mtime and size
+// of what was read of it.
+type indexHead struct {
+	file        string
+	mtime, size int64
+}
+
+func headOf(file string, st os.FileInfo) indexHead {
+	return indexHead{file: file, mtime: st.ModTime().UnixNano(), size: st.Size()}
+}
+
+func (h indexHead) String() string {
+	return indexVersion + "\t" + strconv.FormatInt(h.mtime, 10) + "\t" + strconv.FormatInt(h.size, 10) + "\t" + h.file + "\n"
+}
+
+// parseHead reads a header line, its newline excluded.
+func parseHead(line string) (indexHead, bool) {
+	parts := strings.SplitN(line, "\t", 4)
+	if len(parts) != 4 || parts[0] != indexVersion || parts[3] == "" {
+		return indexHead{}, false
+	}
+	mtime, err1 := strconv.ParseInt(parts[1], 10, 64)
+	size, err2 := strconv.ParseInt(parts[2], 10, 64)
+	if err1 != nil || err2 != nil {
+		return indexHead{}, false
+	}
+	return indexHead{file: parts[3], mtime: mtime, size: size}, true
+}
+
+// readHead is the header of an index file; false when there is none.
+func readHead(path string) (indexHead, bool) {
+	f, err := os.Open(path)
+	if err != nil {
+		return indexHead{}, false
+	}
+	defer f.Close()
+	line, err := bufio.NewReader(f).ReadString('\n')
+	if err != nil {
+		return indexHead{}, false
+	}
+	return parseHead(strings.TrimSuffix(line, "\n"))
+}
+
+// indexUsable is the one rule for whether an index whose header is h may
+// answer for its transcript, st being the transcript as it is now: when it
+// was built from the transcript exactly as it is (same mtime and size), or
+// when it covers at least base, a header this run accepted for it (built,
+// found valid or kept), and no more than the transcript holds now. The
+// second case is a session that kept writing: what was read is still its
+// prefix. A zero base (the build failed) leaves only the first case, so an
+// index left over from before a change is never searched.
+func indexUsable(h, base indexHead, st os.FileInfo) bool {
+	if h.file == "" {
+		return false
+	}
+	if h == headOf(h.file, st) {
+		return true
+	}
+	return base.file == h.file && h.size >= base.size && h.mtime >= base.mtime && h.size <= st.Size()
 }
 
 // ---- what a line contributes ----
@@ -83,8 +141,14 @@ type block struct {
 // candidate is any line that contains a user or assistant type (the type is
 // not the first key: real lines start with "parentUuid"); the decode decides.
 // Subagent lines and other types are left out.
-func lineBlocks(line []byte) []block {
-	if !bytes.Contains(line, userPre) && !bytes.Contains(line, assistantPre) {
+func lineBlocks(line []byte) []block { return parseLine(line, true) }
+
+// parseLine is lineBlocks; with tools false the tool blocks are left out
+// whole, their tokens never extracted (the preview does not show them).
+// Harness records that start with their own type (skipPre, sessiontitle.go)
+// are dropped before any decode.
+func parseLine(line []byte, tools bool) []block {
+	if hasAnyPrefix(line, skipPre) || (!bytes.Contains(line, userPre) && !bytes.Contains(line, assistantPre)) {
 		return nil
 	}
 	var m struct {
@@ -126,10 +190,16 @@ func lineBlocks(line []byte) []block {
 		case "text":
 			out = append(out, textBlock(i, p.Text)...)
 		case "tool_use":
+			if !tools {
+				continue
+			}
 			if t := toolTokens(p.Input); t != "" {
 				out = append(out, block{ord: i, kind: 't', text: t})
 			}
 		case "tool_result":
+			if !tools {
+				continue
+			}
 			if t := toolTokens(p.Content); t != "" {
 				out = append(out, block{ord: i, kind: 't', text: t})
 			}
@@ -201,29 +271,22 @@ func flatText(s string) string {
 
 // ---- building ----
 
-var errChanged = errors.New("was rewritten while it was indexed")
+var (
+	errChanged = errors.New("was rewritten while it was indexed")
+	errKeep    = errors.New("a newer index is already there")
+)
 
 // indexValid reports whether the index file of a transcript was built from
 // the transcript as it is now (same path, mtime and size).
 func indexValid(dir, file string, st os.FileInfo) bool {
-	f, err := os.Open(indexPath(dir, file))
-	if err != nil {
-		return false
-	}
-	defer f.Close()
-	head, err := bufio.NewReader(f).ReadString('\n')
-	return err == nil && head == indexHeader(file, st.ModTime().UnixNano(), st.Size())
+	h, ok := readHead(indexPath(dir, file))
+	return ok && h == headOf(file, st)
 }
 
-// indexTranscript reads the first size bytes of a transcript into index
-// records (without the header).
-func indexTranscript(file string, size int64) ([]byte, error) {
-	f, err := os.Open(file)
-	if err != nil {
-		return nil, err
-	}
-	defer f.Close()
-	br := bufio.NewReaderSize(io.LimitReader(f, size), 256*1024)
+// indexRecords reads the first size bytes of a transcript into index records
+// (without the header).
+func indexRecords(r io.Reader, size int64) ([]byte, error) {
+	br := bufio.NewReaderSize(io.LimitReader(r, size), 256*1024)
 	var out bytes.Buffer
 	var off int64
 	for {
@@ -252,44 +315,96 @@ func indexTranscript(file string, size int64) ([]byte, error) {
 	}
 }
 
+// prepared is an index file ready to publish: its header, its contents and
+// the transcript file it was read from, as it was when opened.
+type prepared struct {
+	head indexHead
+	data []byte
+	src  os.FileInfo
+}
+
+// prepareIndex reads a transcript, as long as it was when opened, into the
+// contents of its index file.
+func prepareIndex(file string) (prepared, error) {
+	f, err := os.Open(file)
+	if err != nil {
+		return prepared{}, err
+	}
+	defer f.Close()
+	st, err := f.Stat()
+	if err != nil {
+		return prepared{}, err
+	}
+	body, err := indexRecords(f, st.Size())
+	if err != nil {
+		return prepared{}, err
+	}
+	head := headOf(file, st)
+	return prepared{head: head, data: append([]byte(head.String()), body...), src: st}, nil
+}
+
+// publishIndex puts a prepared index in place, after checking two things
+// right before the rename. The transcript must still be the file that was
+// read (os.SameFile) and no shorter: errChanged otherwise, and nothing is
+// published. And an index already there that is usable against this one
+// (indexUsable: built from the transcript as it is now, or covering more of
+// it) stays: another builder, which read more, got there first. It returns
+// the header that is in place for the transcript afterwards and whether it
+// is this one.
+func publishIndex(dir string, p prepared) (indexHead, bool, error) {
+	path := indexPath(dir, p.head.file)
+	kept := indexHead{}
+	err := writeIndexFile(path, p.data, func() error {
+		now, err := os.Stat(p.head.file)
+		if err != nil {
+			return err
+		}
+		if !os.SameFile(p.src, now) || now.Size() < p.src.Size() {
+			return errChanged
+		}
+		if cur, ok := readHead(path); ok && cur != p.head && indexUsable(cur, p.head, now) {
+			kept = cur
+			return errKeep
+		}
+		return nil
+	})
+	switch {
+	case errors.Is(err, errKeep):
+		return kept, false, nil
+	case err != nil:
+		return indexHead{}, false, err
+	}
+	return p.head, true, nil
+}
+
 // buildOne makes the index of one transcript valid: nothing to do when it
-// already is (false), else it is built and published (true). The transcript
-// is read up to the size it had when the build started, and checked again
-// before the file is published. A transcript only grows while its session
-// runs, so one that grew meanwhile still has what was read as its prefix:
-// that is published, under the header of what was read, and the next build
-// sees the difference and catches up. One that got shorter was rewritten:
-// it is read again, up to indexBuildRetries times.
-func buildOne(dir, file string) (bool, error) {
+// already is, else it is built and published (true). It returns the header
+// in place afterwards. The transcript is read up to the size it had when
+// opened. A transcript only grows while its session runs, so one that grew
+// meanwhile still has what was read as its prefix: that is published, under
+// the header of what was read, and the next build sees the difference and
+// catches up. One that got shorter, or was replaced, was rewritten: it is
+// read again, up to indexBuildRetries times.
+func buildOne(dir, file string) (indexHead, bool, error) {
 	for range indexBuildRetries {
 		st, err := os.Stat(file)
 		if err != nil {
-			return false, err
+			return indexHead{}, false, err
 		}
-		if indexValid(dir, file, st) {
-			return false, nil
+		if h, ok := readHead(indexPath(dir, file)); ok && h == headOf(file, st) {
+			return h, false, nil
 		}
-		body, err := indexTranscript(file, st.Size())
+		p, err := prepareIndex(file)
 		if err != nil {
-			return false, err
+			return indexHead{}, false, err
 		}
-		data := append([]byte(indexHeader(file, st.ModTime().UnixNano(), st.Size())), body...)
-		err = writeIndexFile(indexPath(dir, file), data, func() error {
-			now, err := os.Stat(file)
-			if err != nil {
-				return err
-			}
-			if now.Size() < st.Size() {
-				return errChanged
-			}
-			return nil
-		})
+		h, built, err := publishIndex(dir, p)
 		if errors.Is(err, errChanged) {
 			continue
 		}
-		return err == nil, err
+		return h, built, err
 	}
-	return false, errChanged
+	return indexHead{}, false, errChanged
 }
 
 // writeIndexFile puts data at path through a temporary file and a rename, so
@@ -327,14 +442,16 @@ func writeIndexFile(path string, data []byte, check func() error) (err error) {
 }
 
 // buildIndex makes the index of every session valid, NumCPU transcripts at a
-// time. It returns how many it built (the others were already valid) and
-// what failed, one error per transcript. progress, when given, is called
+// time. It returns how many it built (the others were already valid), the
+// header in place for each transcript that did not fail (what loadIndex
+// accepts) and what failed, one error per transcript. progress, when given, is called
 // after each transcript with how many are done out of the total; it may be
 // called from several goroutines, never at the same time.
-func buildIndex(dir string, sessions []*session, progress func(done, total int)) (int, []error) {
+func buildIndex(dir string, sessions []*session, progress func(done, total int)) (int, map[string]indexHead, []error) {
 	jobs := make(chan *session)
 	var mu sync.Mutex
 	var errs []error
+	heads := make(map[string]indexHead, len(sessions))
 	built, done := 0, 0
 	var wg sync.WaitGroup
 	for range max(1, runtime.NumCPU()) {
@@ -342,7 +459,7 @@ func buildIndex(dir string, sessions []*session, progress func(done, total int))
 		go func() {
 			defer wg.Done()
 			for s := range jobs {
-				ok, err := buildOne(dir, s.file)
+				h, ok, err := buildOne(dir, s.file)
 				mu.Lock()
 				done++
 				if ok {
@@ -350,6 +467,8 @@ func buildIndex(dir string, sessions []*session, progress func(done, total int))
 				}
 				if err != nil {
 					errs = append(errs, fmt.Errorf("%s: %w", tildePath(s.file, homeDir()), err))
+				} else {
+					heads[s.file] = h
 				}
 				if progress != nil {
 					progress(done, len(sessions))
@@ -363,7 +482,7 @@ func buildIndex(dir string, sessions []*session, progress func(done, total int))
 	}
 	close(jobs)
 	wg.Wait()
-	return built, errs
+	return built, heads, errs
 }
 
 // pruneIndex deletes the index files of transcripts that are gone: not among
@@ -417,20 +536,8 @@ func pruneIndex(dir string, sessions []*session) (int, error) {
 // indexSource is the transcript an index file was built from, "" when the
 // header cannot be read.
 func indexSource(path string) string {
-	f, err := os.Open(path)
-	if err != nil {
-		return ""
-	}
-	defer f.Close()
-	head, err := bufio.NewReader(f).ReadString('\n')
-	if err != nil {
-		return ""
-	}
-	parts := strings.SplitN(strings.TrimSuffix(head, "\n"), "\t", 4)
-	if len(parts) != 4 || parts[0] != indexVersion {
-		return ""
-	}
-	return parts[3]
+	h, _ := readHead(path)
+	return h.file
 }
 
 // ---- loading and searching ----
@@ -441,18 +548,21 @@ type record struct {
 	ord  int
 	kind byte
 	text string // folded (foldBytes): same bytes as the original but for case
+	pos  int64  // where its line starts in the index file, for originalText
 }
 
 // convIndex is the index of the listed sessions, loaded in memory once per
 // use of the mode: every search after that only reads memory.
 type convIndex struct {
-	byFile map[string][]record
+	byFile  map[string][]record
+	missing int // sessions without a usable index: their conversations are not searched
 }
 
-// loadIndex reads the index files of the sessions. A session without one
-// (never built, or it failed) has no records; a file that does not belong to
-// the session is not read.
-func loadIndex(dir string, sessions []*session) *convIndex {
+// loadIndex reads the index files of the sessions. heads is what the build
+// that ran just before accepted for each transcript (buildIndex); an index
+// that is not usable against it (indexUsable) is not read, and neither is a
+// session without one: those are counted in missing.
+func loadIndex(dir string, sessions []*session, heads map[string]indexHead) *convIndex {
 	ix := &convIndex{byFile: make(map[string][]record, len(sessions))}
 	jobs := make(chan *session)
 	var mu sync.Mutex
@@ -462,12 +572,13 @@ func loadIndex(dir string, sessions []*session) *convIndex {
 		go func() {
 			defer wg.Done()
 			for s := range jobs {
-				recs, ok := readRecords(indexPath(dir, s.file), s.file)
-				if !ok {
-					continue
-				}
+				recs, ok := readRecords(indexPath(dir, s.file), s.file, heads[s.file])
 				mu.Lock()
-				ix.byFile[s.file] = recs
+				if ok {
+					ix.byFile[s.file] = recs
+				} else {
+					ix.missing++
+				}
 				mu.Unlock()
 			}
 		}()
@@ -480,9 +591,11 @@ func loadIndex(dir string, sessions []*session) *convIndex {
 	return ix
 }
 
-// readRecords parses an index file of file, its text case-folded in place:
-// one string for the whole file, and every record a piece of it.
-func readRecords(path, file string) ([]record, bool) {
+// readRecords parses the index file of file, its text case-folded in place:
+// one string for the whole file, and every record a piece of it. The header
+// read with the records must be usable against base and the transcript as it
+// is now (indexUsable); false otherwise.
+func readRecords(path, file string, base indexHead) ([]record, bool) {
 	data, err := os.ReadFile(path)
 	if err != nil {
 		return nil, false
@@ -491,13 +604,18 @@ func readRecords(path, file string) ([]record, bool) {
 	if nl < 0 {
 		return nil, false
 	}
-	parts := strings.SplitN(string(data[:nl]), "\t", 4)
-	if len(parts) != 4 || parts[0] != indexVersion || parts[3] != file {
+	h, ok := parseHead(string(data[:nl]))
+	if !ok || h.file != file {
+		return nil, false
+	}
+	st, err := os.Stat(file)
+	if err != nil || !indexUsable(h, base, st) {
 		return nil, false
 	}
 	body := data[nl+1:]
 	foldBytes(body)
 	all := string(body)
+	pos := int64(nl + 1)
 	var recs []record
 	for len(all) > 0 {
 		end := strings.IndexByte(all, '\n')
@@ -505,8 +623,10 @@ func readRecords(path, file string) ([]record, bool) {
 			end = len(all)
 		}
 		if r, ok := parseRecord(all[:end]); ok {
+			r.pos = pos
 			recs = append(recs, r)
 		}
+		pos += int64(end + 1)
 		all = all[min(len(all), end+1):]
 	}
 	return recs, true
@@ -526,28 +646,31 @@ func parseRecord(line string) (record, bool) {
 }
 
 // originalText is the text of one record as it was written, case and all,
-// read again from the index file; "" when it is no longer there.
-func originalText(dir, file string, off int64, ord int) string {
-	data, err := os.ReadFile(indexPath(dir, file))
+// read again from the index file at the record's own position (the folded
+// text has its length, so the line ends where it did); "" when the file no
+// longer has that record there (a newer build replaced it).
+func originalText(dir, file string, r record) string {
+	if r.pos < 1 {
+		return ""
+	}
+	f, err := os.Open(indexPath(dir, file))
 	if err != nil {
 		return ""
 	}
-	_, body, ok := bytes.Cut(data, []byte{'\n'})
-	if !ok {
+	defer f.Close()
+	n := len(strconv.FormatInt(r.off, 10)) + 1 + len(strconv.Itoa(r.ord)) + 3 + len(r.text)
+	buf := make([]byte, n+2) // the newline before the line and the one after it
+	if _, err := f.ReadAt(buf, r.pos-1); err != nil {
 		return ""
 	}
-	for len(body) > 0 {
-		line := body
-		if i := bytes.IndexByte(body, '\n'); i >= 0 {
-			line, body = body[:i], body[i+1:]
-		} else {
-			body = nil
-		}
-		if r, ok := parseRecord(string(line)); ok && r.off == off && r.ord == ord {
-			return r.text
-		}
+	if buf[0] != '\n' || buf[len(buf)-1] != '\n' {
+		return ""
 	}
-	return ""
+	got, ok := parseRecord(string(buf[1 : len(buf)-1]))
+	if !ok || got.off != r.off || got.ord != r.ord || got.kind != r.kind {
+		return ""
+	}
+	return got.text
 }
 
 // contentTerms splits a content query into what must appear: words separated

@@ -12,6 +12,7 @@ import (
 	"time"
 
 	tea "charm.land/bubbletea/v2"
+	"charm.land/lipgloss/v2"
 	"github.com/charmbracelet/x/ansi"
 )
 
@@ -245,8 +246,7 @@ func many(prefix string, n int) []string {
 
 func hitFor(t *testing.T, s *session, q string) contentHit {
 	t.Helper()
-	buildIndex(indexDir(), []*session{s}, nil)
-	hits := searchIndex(loadIndex(indexDir(), []*session{s}), []*session{s}, q)
+	hits := searchIndex(buildLoad(indexDir(), []*session{s}), []*session{s}, q)
 	if len(hits) != 1 {
 		t.Fatalf("%q: %d hits", q, len(hits))
 	}
@@ -255,7 +255,7 @@ func hitFor(t *testing.T, s *session, q string) contentHit {
 
 func anchoredLines(t *testing.T, s *session, h contentHit, q string, width int) ([]string, int) {
 	t.Helper()
-	text := originalText(indexDir(), s.file, h.anchor.off, h.anchor.ord)
+	text := originalText(indexDir(), s.file, h.anchor)
 	out, at := renderAnchored(s, h.anchor, text, contentTerms(q), width)
 	return strings.Split(out, "\n"), at
 }
@@ -302,12 +302,15 @@ func TestPreviewOfAMatchPastTheClip(t *testing.T) {
 	s := ixTranscript(t, t.TempDir(), "s", ixUser(long), ixAssistant([]any{textBlock("ok")}))
 	h := hitFor(t, s, "deepneedle")
 	out, at := anchoredLines(t, s, h, "deepneedle", 200)
-	block := strings.Join(out[at:], "\n")
-	if !strings.Contains(block, matchOver(stUser).Render("deepneedle")) {
-		t.Fatalf("the clip is centred on the match, marked:\n%s", ansi.Strip(block))
+	if !strings.Contains(out[at], matchOver(stUser).Render("deepneedle")) {
+		t.Fatalf("the preview opens on the line of the match, marked: %q", ansi.Strip(out[at]))
 	}
-	if !strings.HasPrefix(ansi.Strip(out[at]), "❯ …") {
-		t.Errorf("the clip says it cut the start: %q", ansi.Strip(out[at]))
+	start := at
+	for start > 0 && !strings.HasPrefix(ansi.Strip(out[start]), "❯ ") {
+		start--
+	}
+	if !strings.HasPrefix(ansi.Strip(out[start]), "❯ …") {
+		t.Errorf("the clip says it cut the start: %q", ansi.Strip(out[start]))
 	}
 	if first := ansi.Strip(clip(long)); strings.Contains(first, "deepneedle") {
 		t.Fatal("fixture: the plain clip must not reach the match")
@@ -389,5 +392,105 @@ func TestContentQueryWithoutTerms(t *testing.T) {
 	m.ti.SetValue("~")
 	if !m.searching() {
 		t.Error("~ is a term for content search")
+	}
+}
+
+// TestScopeRoundTripSearchesAgain: the scope going all the way around before
+// the search of the new scope ran still leaves a search to run, and its rows
+// come back; a scope change with an empty query drops the old rows too, so
+// they never flash on the next key.
+func TestScopeRoundTripSearchesAgain(t *testing.T) {
+	sessions := contentFixture(t)
+	m := newModel(sessions, "", options{query: "needle", content: true})
+	m = settle(t, m, m.Init(), ready)
+	m, _ = step(m, keyCtrlA) // everywhere -> + missing dirs, its tick outstanding
+	m, cmd := step(m, keyCtrlA)
+	if m.all || !m.pending() {
+		t.Fatalf("back on the first scope: all %v, pending %v (rows %s)", m.all, m.pending(), rowIDs(m))
+	}
+	m = settle(t, m, cmd, ready)
+	if rowIDs(m) != "s1,s2" {
+		t.Errorf("the search ran again: %s", rowIDs(m))
+	}
+	for range len("needle") {
+		m, _ = step(m, tea.KeyPressMsg{Code: tea.KeyBackspace})
+	}
+	m, _ = step(m, keyCtrlA)
+	if len(m.hitRows) != 0 {
+		t.Fatalf("a scope change with no query kept the old rows: %d", len(m.hitRows))
+	}
+	m, _ = step(m, typed("n")[0])
+	if len(m.rows) != 0 {
+		t.Errorf("the old scope's rows flashed: %s", rowIDs(m))
+	}
+}
+
+// TestContentModeReadsItsOwnQuery: in content search a bare ~ is a query
+// (No matches), and a bare quote is not (the cursor stays).
+func TestContentModeReadsItsOwnQuery(t *testing.T) {
+	sessions := contentFixture(t)
+	m := newModel(sessions, "", options{query: "~", content: true})
+	m = settle(t, m, m.Init(), ready)
+	if list := ansi.Strip(m.leftColumn()); len(m.rows) != 0 || !strings.Contains(list, "No matches") {
+		t.Errorf("~ found nothing: rows %s, list %q", rowIDs(m), list)
+	}
+	m, _ = step(m, tea.KeyPressMsg{Code: tea.KeyBackspace})
+	m, _ = step(m, keyDown)
+	if m.cursor != 1 {
+		t.Fatalf("fixture: cursor %d", m.cursor)
+	}
+	m, _ = step(m, typed(`"`)[0])
+	if m.cursor != 1 {
+		t.Errorf("a bare quote moved the cursor to %d", m.cursor)
+	}
+}
+
+// TestRenderHitMarksAcrossTheWrap: a phrase the wrap splits is marked on
+// both lines, the prefix is never marked, and the block opens on the line of
+// its first match.
+func TestRenderHitMarksAcrossTheWrap(t *testing.T) {
+	terms := contentTerms(`"quartz lantern"`)
+	out, at := renderHit('a', "aaaaaaaaaaaa quartz lantern", terms, 20)
+	lines := strings.Split(out, "\n")
+	match := matchOver(lipgloss.NewStyle())
+	if len(lines) != 2 || !strings.Contains(lines[0], match.Render("quartz")) || !strings.Contains(lines[1], match.Render("lantern")) {
+		t.Fatalf("both halves are marked:\n%q", lines)
+	}
+	if at != 0 {
+		t.Errorf("first match on line %d, want 0", at)
+	}
+	out, _ = renderHit('t', "tool-x", contentTerms("tool"), 80)
+	if want := highlight("tool: tool-x", []int{6, 7, 8, 9}, stDim); out != want {
+		t.Errorf("the prefix was marked:\n got %q\nwant %q", out, want)
+	}
+	long := strings.Repeat("filler ", 60) + "deepneedle"
+	out, at = renderHit('u', long, contentTerms("deepneedle"), 40)
+	if lines := strings.Split(out, "\n"); at == 0 || !strings.Contains(lines[at], matchOver(stUser).Render("deepneedle")) {
+		t.Errorf("the block opens on the match's line, got %d", at)
+	}
+}
+
+// TestPreviewHugeLineAfterTheHit: a line bigger than the window right after
+// the anchor is not loaded; a read error is returned, not taken for the end.
+func TestPreviewHugeLineAfterTheHit(t *testing.T) {
+	sandboxIndex(t)
+	huge := ixUser([]any{map[string]any{"type": "tool_result", "content": strings.Repeat("z", anchorWindow+100_000)}})
+	s := ixTranscript(t, t.TempDir(), "s", ixUser("start"), ixUser("the hit is here"), huge, ixAssistant([]any{textBlock("after it")}))
+	h := hitFor(t, s, "hit is")
+	lines, _, cutAfter, err := readAround(s.file, h.anchor.off)
+	if err != nil || !cutAfter {
+		t.Fatalf("err %v, cut after %v", err, cutAfter)
+	}
+	for _, l := range lines {
+		if len(l.data) > anchorWindow {
+			t.Fatalf("a line of %d bytes was loaded", len(l.data))
+		}
+	}
+	out, at := anchoredLines(t, s, h, "hit is", 80)
+	if !strings.Contains(ansi.Strip(out[at]), "the hit is here") || !strings.Contains(ansi.Strip(strings.Join(out, "\n")), "… later turns left out") {
+		t.Errorf("the hit, and the cut after it: %q", ansi.Strip(strings.Join(out, "\n")))
+	}
+	if _, _, _, err := readAround(t.TempDir(), 0); err == nil {
+		t.Error("a read error was taken for the end of the file")
 	}
 }

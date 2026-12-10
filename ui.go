@@ -337,9 +337,19 @@ func (m *model) refilter(keep bool) {
 		file = s.file
 	}
 	m.applyFilter()
-	if keep || !hasTerms(m.ti.Value()) {
+	if keep || !m.hasQuery() {
 		m.keepCursorOn(file)
 	}
+}
+
+// hasQuery reports whether the input holds a query as the mode reads it:
+// content terms (contentTerms) in content search, else hasTerms. Without one
+// nothing is filtered, so the list never says "No matches".
+func (m *model) hasQuery() bool {
+	if m.content {
+		return len(contentTerms(m.ti.Value())) > 0
+	}
+	return hasTerms(m.ti.Value())
 }
 
 // nextScope is the scope ctrl+a, the family's "list more" key, moves to, and
@@ -422,9 +432,10 @@ func (m *model) setOption(id string, v int) tea.Cmd {
 		m.workOutHere()
 	}
 	saveSetting(stateDir(), "scope", map[string]string{scopeHere: "here", scopeAll: "everywhere", scopeMissing: "missing"}[name])
-	if m.searching() {
-		m.hitRows = nil // the old scope's rows: the list says it is searching
-	}
+	// The old scope's rows go, whatever the query (they would flash on the
+	// next key), and so does what they were for: a scope that comes back
+	// around before the search ran is still a search to run.
+	m.hitRows, m.hitKey = nil, searchKey{gen: -1}
 	m.syncHelp()
 	m.refilter(true)
 	m.renderList()
@@ -481,7 +492,7 @@ func (m *model) setContent(on bool) tea.Cmd {
 		return nil
 	}
 	m.content = on
-	m.hitRows, m.hitKey = nil, searchKey{}
+	m.hitRows, m.hitKey = nil, searchKey{gen: -1}
 	m.syncPlaceholder()
 	m.syncHelp()
 	m.refilter(true)
@@ -522,7 +533,7 @@ func indexCmd(dir string, sessions []*session, prune bool) tea.Cmd {
 	return func() tea.Msg {
 		ch := make(chan tea.Msg, 1)
 		go func() {
-			_, errs := buildIndex(dir, sessions, func(done, total int) {
+			_, heads, errs := buildIndex(dir, sessions, func(done, total int) {
 				select { // progress may be dropped; the end never is
 				case ch <- indexProgressMsg{done: done, total: total, ch: ch}:
 				default:
@@ -531,7 +542,7 @@ func indexCmd(dir string, sessions []*session, prune bool) tea.Cmd {
 			if prune {
 				_, _ = pruneIndex(dir, sessions)
 			}
-			ch <- indexDoneMsg{ix: loadIndex(dir, sessions), errs: errs}
+			ch <- indexDoneMsg{ix: loadIndex(dir, sessions, heads), errs: errs}
 		}()
 		return <-ch
 	}
@@ -759,8 +770,13 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case indexDoneMsg:
 		m.indexing, m.ix, m.ixDone, m.ixTotal = false, msg.ix, 0, 0
 		m.ixGen++
-		if n := len(msg.errs); n > 0 {
-			m.notice = plural(n, "transcript") + " could not be indexed: " + msg.errs[0].Error()
+		// A transcript whose build failed has no usable index, so it is
+		// among the missing ones too.
+		if n := max(len(msg.errs), msg.ix.missing); n > 0 {
+			m.notice = plural(n, "transcript") + " could not be indexed"
+			if len(msg.errs) > 0 {
+				m.notice += ": " + msg.errs[0].Error()
+			}
 		}
 		return m, m.scheduleSearch()
 
@@ -985,8 +1001,8 @@ func (m model) leftColumn() string {
 		return m.listVP.View()
 	}
 	q := m.ti.Value()
-	if !hasTerms(q) {
-		q = "" // spaces, a bare ~ or ': not a query, so not "No matches"
+	if !m.hasQuery() {
+		q = "" // not a query in this mode (spaces; a bare ~ or ' for titles, a bare " for content): not "No matches"
 	}
 	if m.pending() && m.loadErr == "" {
 		what := " Searching…"

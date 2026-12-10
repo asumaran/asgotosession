@@ -173,7 +173,8 @@ directory is gone stays hidden without `-all`. When nothing matches, the list
 says so and names the key that widens it. `-all` starts with the missing
 directories listed, and `query` is the initial filter. `-grep text` opens
 searching inside the conversations for `text`; `-index` builds what is missing
-of that index and exits (1 when some transcript could not be indexed).
+of that index and exits (1 when some transcript could not be indexed or some
+account could not be listed).
 `ASGOTOSESSION_OPENER` replaces `claude` (a command line: a wrapper, or extra
 flags).
 
@@ -214,9 +215,12 @@ herdr plugin link "$PWD"   # register the working copy (no build step)
 `-dump` lists what the popup would: `-here` or `-all` when given, else the
 scope left chosen last time. The first line counts the accounts and says the
 scope (`transcripts: 4 accounts (personal, able, mas, syft), … (scope: everywhere)`).
-With `-grep` the first line times the index build, its load and the search
-apart, and each session is followed by the kind of the turn that matched
-(`u` you, `a` Claude, `t` a tool) and an excerpt around the term.
+With `-grep` the first line times the index build, its load, the search and
+the excerpts apart, and each session is followed by the kind of the turn that
+matched (`u` you, `a` Claude, `t` a tool) and an excerpt around the term. A
+session that could not be indexed is not searched: stderr says how many and
+the exit status is 1. A query with nothing to search for (a bare `"`) is a
+usage error.
 
 Runtime state (the cache `sessions-v2.json`, the conversation index `index/`,
 the settings `scope` and `split-columns`) lives in `HERDR_PLUGIN_STATE_DIR`; standalone runs use the

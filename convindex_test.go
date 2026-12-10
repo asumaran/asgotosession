@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -66,9 +67,11 @@ func TestLineBlocks(t *testing.T) {
 		{"sidechain", realLine("assistant", []any{textBlock("subagent chatter")}, true), ""},
 		{"other types", `{"parentUuid":"p","type":"progress","data":{"type":"user","message":{"content":"nested"}}}`, ""},
 		{"not JSON", `{"type":"user" broken`, ""},
+		{"harness record", `{"type":"api-request","body":{"type":"user","message":{"content":"never"}}}`, ""},
 		{"tool_use: tokens only", ixAssistant([]any{map[string]any{"type": "tool_use", "name": "Bash",
 			"input": map[string]any{"command": "gh pr view https://github.com/o/r/pull/8972 --body secretbody for ESHOP-551 and #12\nnext"}}}),
-			"0t:https://github.com/o/r/pull/8972 ESHOP-551 #12 pull/8972"},
+			// pull/8972 is part of the URL's token, not one of its own
+			"0t:https://github.com/o/r/pull/8972 ESHOP-551 #12"},
 		{"tool_result: tokens only", ixUser([]any{map[string]any{"type": "tool_result", "tool_use_id": "x",
 			"content": []any{textBlock("see https://example.com/a.\nbody text only")}}}), "0t:https://example.com/a"},
 		{"tool block without tokens", ixUser([]any{map[string]any{"type": "tool_result", "content": "plain output"}}), ""},
@@ -78,22 +81,17 @@ func TestLineBlocks(t *testing.T) {
 	}
 	for _, c := range cases {
 		got := kinds(lineBlocks([]byte(c.line)))
-		// the token order of a tool block follows the regexp's scan of each string
-		if c.name == "tool_use: tokens only" {
-			for _, tok := range []string{"https://github.com/o/r/pull/8972", "ESHOP-551", "#12", "pull/8972"} {
-				if !strings.Contains(got, tok) {
-					t.Errorf("%s: %q lacks %q", c.name, got, tok)
-				}
-			}
-			if strings.Contains(got, "secretbody") || strings.Contains(got, "gh pr view") {
-				t.Errorf("%s: the body of a tool block is not indexed: %q", c.name, got)
-			}
-			continue
-		}
 		if got != c.want {
 			t.Errorf("%s:\n got %q\nwant %q", c.name, got, c.want)
 		}
 	}
+}
+
+// buildLoad builds the index of the sessions and loads what the build
+// accepted, as the popup and -grep do.
+func buildLoad(dir string, sessions []*session) *convIndex {
+	_, heads, _ := buildIndex(dir, sessions, nil)
+	return loadIndex(dir, sessions, heads)
 }
 
 func sandboxIndex(t *testing.T) string {
@@ -111,14 +109,14 @@ func TestBuildIndexAndInvalidate(t *testing.T) {
 	b := ixTranscript(t, src, "b", ixUser("other session"))
 	sessions := []*session{a, b}
 	var calls int
-	built, errs := buildIndex(dir, sessions, func(done, total int) { calls++ })
+	built, _, errs := buildIndex(dir, sessions, func(done, total int) { calls++ })
 	if built != 2 || len(errs) != 0 || calls != 2 {
 		t.Fatalf("first build: built %d, errs %v, progress calls %d", built, errs, calls)
 	}
-	if built, _ := buildIndex(dir, sessions, nil); built != 0 {
+	if built, _, _ := buildIndex(dir, sessions, nil); built != 0 {
 		t.Fatalf("second build should find every index valid, built %d", built)
 	}
-	if hits := searchIndex(loadIndex(dir, sessions), sessions, "appended"); len(hits) != 0 {
+	if hits := searchIndex(buildLoad(dir, sessions), sessions, "appended"); len(hits) != 0 {
 		t.Fatalf("nothing says appended yet: %v", hits)
 	}
 	f, _ := os.OpenFile(a.file, os.O_APPEND|os.O_WRONLY, 0)
@@ -128,10 +126,10 @@ func TestBuildIndexAndInvalidate(t *testing.T) {
 	if indexValid(dir, a.file, st) {
 		t.Fatal("an index must not stay valid after the transcript grew")
 	}
-	if built, _ := buildIndex(dir, sessions, nil); built != 1 {
+	if built, _, _ := buildIndex(dir, sessions, nil); built != 1 {
 		t.Fatalf("only the grown transcript is built again, built %d", built)
 	}
-	hits := searchIndex(loadIndex(dir, sessions), sessions, "APPENDED")
+	hits := searchIndex(buildLoad(dir, sessions), sessions, "APPENDED")
 	if len(hits) != 1 || hits[0].s != a || hits[0].anchor.kind != 'u' {
 		t.Fatalf("the appended prompt is found: %+v", hits)
 	}
@@ -147,7 +145,7 @@ func TestBuildIndexReportsAFailedWrite(t *testing.T) {
 	if err := os.WriteFile(blocked, []byte("a file where the dir should be"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	built, errs := buildIndex(blocked, []*session{a}, nil)
+	built, _, errs := buildIndex(blocked, []*session{a}, nil)
 	if built != 0 || len(errs) != 1 || !strings.Contains(errs[0].Error(), "a.jsonl") {
 		t.Fatalf("built %d, errs %v", built, errs)
 	}
@@ -175,7 +173,7 @@ func TestTwoBuildersOnOneTranscript(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			if _, err := buildOne(dir, a.file); err != nil {
+			if _, _, err := buildOne(dir, a.file); err != nil {
 				t.Error(err)
 			}
 		}()
@@ -185,7 +183,7 @@ func TestTwoBuildersOnOneTranscript(t *testing.T) {
 	if !indexValid(dir, a.file, st) {
 		t.Fatal("the index is not valid after concurrent builds")
 	}
-	recs, ok := readRecords(indexPath(dir, a.file), a.file)
+	recs, ok := readRecords(indexPath(dir, a.file), a.file, indexHead{})
 	if !ok || len(recs) != 2000 {
 		t.Fatalf("records = %d, ok = %v", len(recs), ok)
 	}
@@ -244,8 +242,7 @@ func TestSearchIndex(t *testing.T) {
 		ixAssistant([]any{textBlock("retention cleanupperioddays again, later")}))
 	other := ixTranscript(t, src, "other", ixUser("nothing relevant"))
 	sessions := []*session{split, both, other}
-	buildIndex(dir, sessions, nil)
-	ix := loadIndex(dir, sessions)
+	ix := buildLoad(dir, sessions)
 	ids := func(hits []contentHit) string {
 		var out []string
 		for _, h := range hits {
@@ -355,8 +352,7 @@ func TestToolTokensAreStable(t *testing.T) {
 func TestPhraseAcrossALineBreak(t *testing.T) {
 	dir := sandboxIndex(t)
 	s := ixTranscript(t, t.TempDir(), "s", ixAssistant([]any{textBlock("see the\n\n  fix below")}))
-	buildIndex(dir, []*session{s}, nil)
-	ix := loadIndex(dir, []*session{s})
+	ix := buildLoad(dir, []*session{s})
 	for _, q := range []string{`"the fix"`, `"the   fix"`} {
 		if len(searchIndex(ix, []*session{s}, q)) != 1 {
 			t.Errorf("%s does not match across the line break", q)
@@ -388,13 +384,13 @@ func TestGrowingTranscriptIsIndexed(t *testing.T) {
 			}
 		}
 	}()
-	_, err := buildOne(dir, s.file)
+	h, _, err := buildOne(dir, s.file)
 	close(stop)
 	<-done
 	if err != nil {
 		t.Fatalf("a growing transcript is an error: %v", err)
 	}
-	if hits := searchIndex(loadIndex(dir, []*session{s}), []*session{s}, "early prompt 2999"); len(hits) != 1 {
+	if hits := searchIndex(loadIndex(dir, []*session{s}, map[string]indexHead{s.file: h}), []*session{s}, "early prompt 2999"); len(hits) != 1 {
 		t.Error("the prefix that was read is searchable")
 	}
 }
@@ -415,5 +411,139 @@ func TestPruneDropsStaleTemporaryFiles(t *testing.T) {
 	}
 	if _, err := os.Stat(fresh); err != nil {
 		t.Error("a fresh temporary file stays")
+	}
+}
+
+// TestPreviewLinesLeaveToolsOut: the preview asks for a line without its
+// tool blocks, whose tokens are then never extracted.
+func TestPreviewLinesLeaveToolsOut(t *testing.T) {
+	line := ixAssistant([]any{textBlock("Opening the PR."), map[string]any{"type": "tool_use",
+		"input": map[string]any{"url": "https://x.dev/pull/7"}}, textBlock("Second block.")})
+	if got := kinds(parseLine([]byte(line), false)); got != "0a:Opening the PR. | 2a:Second block." {
+		t.Errorf("without tools: %q", got)
+	}
+}
+
+func appendTo(t *testing.T, file, line string, at time.Time) {
+	t.Helper()
+	f, err := os.OpenFile(file, os.O_APPEND|os.O_WRONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.WriteString(line + "\n")
+	f.Close()
+	os.Chtimes(file, at, at)
+}
+
+// TestOlderBuilderKeepsTheNewerIndex: two builders of one transcript, the
+// first reading it before an append and publishing last, leave the index of
+// the one that read more.
+func TestOlderBuilderKeepsTheNewerIndex(t *testing.T) {
+	dir := sandboxIndex(t)
+	s := ixTranscript(t, t.TempDir(), "s", ixUser("first prompt"))
+	older, err := prepareIndex(s.file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	appendTo(t, s.file, ixUser("appended later"), time.Now().Add(time.Second))
+	newer, err := prepareIndex(s.file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if h, built, err := publishIndex(dir, newer); err != nil || !built || h != newer.head {
+		t.Fatalf("the newer builder publishes: %v %v %v", h, built, err)
+	}
+	h, built, err := publishIndex(dir, older)
+	if err != nil || built || h != newer.head {
+		t.Fatalf("the older builder keeps the newer index: head %v, built %v, err %v", h, built, err)
+	}
+	if got, _ := readHead(indexPath(dir, s.file)); got != newer.head {
+		t.Fatalf("the index in place is the older one: %v", got)
+	}
+	ix := loadIndex(dir, []*session{s}, map[string]indexHead{s.file: h})
+	if len(searchIndex(ix, []*session{s}, "appended")) != 1 {
+		t.Error("what the newer builder read is searched")
+	}
+}
+
+// TestPublishChecksTheFile: a transcript replaced by another file of the same
+// size, or cut shorter, while it was read publishes nothing.
+func TestPublishChecksTheFile(t *testing.T) {
+	dir := sandboxIndex(t)
+	s := ixTranscript(t, t.TempDir(), "s", ixUser("original words"))
+	p, err := prepareIndex(s.file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	data, _ := os.ReadFile(s.file)
+	repl := s.file + ".new"
+	os.WriteFile(repl, []byte(strings.Replace(string(data), "original", "replaced", 1)), 0o644)
+	if err := os.Rename(repl, s.file); err != nil {
+		t.Fatal(err)
+	}
+	if _, built, err := publishIndex(dir, p); !errors.Is(err, errChanged) || built {
+		t.Fatalf("a replaced transcript of the same size: built %v, err %v", built, err)
+	}
+	if _, err := os.Stat(indexPath(dir, s.file)); !os.IsNotExist(err) {
+		t.Fatal("an index of the replaced file was published")
+	}
+	p, _ = prepareIndex(s.file)
+	os.Truncate(s.file, 10)
+	if _, built, err := publishIndex(dir, p); !errors.Is(err, errChanged) || built {
+		t.Errorf("a transcript cut shorter: built %v, err %v", built, err)
+	}
+}
+
+// TestStaleIndexIsNotSearched: the index of a transcript that changed since,
+// whose rebuild failed (the state volume full, say), is not searched: the
+// removed text gives no hit, and the session is counted as not indexed.
+func TestStaleIndexIsNotSearched(t *testing.T) {
+	dir := sandboxIndex(t)
+	s := ixTranscript(t, t.TempDir(), "s", ixUser("removedword was said here"))
+	ss := []*session{s}
+	if _, _, errs := buildIndex(dir, ss, nil); len(errs) != 0 {
+		t.Fatal(errs)
+	}
+	os.WriteFile(s.file, []byte(ixUser("a different conversation, and a longer one")+"\n"), 0o644)
+	if err := os.Chmod(dir, 0o555); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.Chmod(dir, 0o755) })
+	_, heads, errs := buildIndex(dir, ss, nil)
+	if len(errs) != 1 {
+		t.Fatalf("the rebuild must fail: %v", errs)
+	}
+	ix := loadIndex(dir, ss, heads)
+	if hits := searchIndex(ix, ss, "removedword"); len(hits) != 0 || ix.missing != 1 {
+		t.Fatalf("the stale index answered: hits %d, missing %d", len(hits), ix.missing)
+	}
+	var out, errw strings.Builder
+	if code := runGrep(&out, &errw, ss, options{query: "removedword", content: true, all: true}); code != 1 ||
+		!strings.Contains(errw.String(), "1 session could not be indexed") {
+		t.Errorf("-dump -grep says it: code %d, stderr %q", code, errw.String())
+	}
+}
+
+// TestOriginalTextReadsItsRecord: each record is read back at its own
+// position, case and all; once the file holds another record there, nothing
+// comes back rather than another block's text.
+func TestOriginalTextReadsItsRecord(t *testing.T) {
+	dir := sandboxIndex(t)
+	s := ixTranscript(t, t.TempDir(), "s", ixUser("Alpha ÉCOLE One"), ixAssistant([]any{textBlock("Beta"), textBlock("Gamma Two")}))
+	ix := buildLoad(dir, []*session{s})
+	recs := ix.byFile[s.file]
+	want := []string{"Alpha ÉCOLE One", "Beta", "Gamma Two"}
+	if len(recs) != len(want) {
+		t.Fatalf("records: %+v", recs)
+	}
+	for i, r := range recs {
+		if got := originalText(dir, s.file, r); got != want[i] {
+			t.Errorf("record %d: %q, want %q", i, got, want[i])
+		}
+	}
+	os.WriteFile(s.file, []byte(ixUser("a new first line")+"\n"+ixUser("Alpha ÉCOLE One")+"\n"), 0o644)
+	buildIndex(dir, []*session{s}, nil)
+	if got := originalText(dir, s.file, recs[2]); got != "" {
+		t.Errorf("a record that moved: %q", got)
 	}
 }

@@ -48,7 +48,8 @@ is read from each:
 
 - Content search (`convindex.go`) reads more: every line that contains
   `"type":"user"` or `"type":"assistant"` (anywhere in the line: real lines
-  start with `{"parentUuid":`), decoded and checked for its top-level type,
+  start with `{"parentUuid":`; a line that starts with a `skipPre` type is
+  dropped first), decoded and checked for its top-level type,
   sidechains left out; of its `message.content` (a string, or a list of
   typed blocks), the `text` blocks (typed by the user as for the first
   prompt, or written by the assistant) and, of `tool_use` (`input`) and
@@ -70,11 +71,15 @@ are split by concern:
   `-index`, the internal `-await-focus`), `tea.NewProgram`, post-quit
   `runResume`, `runDump` (it writes to an `io.Writer`, so the tests read what
   `-dump` prints; its first line counts the accounts and each row names its
-  account), `runGrep` (`-dump -grep`) and `runIndex` (`-index`).
+  account), `indexMain` / `runIndex` (`-index`) and `grepMain` / `runGrep`
+  (`-dump -grep`); neither asks herdr for live sessions.
 - `convindex.go`: the conversation index content search reads: `lineBlocks`
-  (what a transcript line contributes), `buildIndex` / `buildOne` /
+  / `parseLine` (what a transcript line contributes; the preview asks without
+  tool blocks), `indexHead` and `indexUsable` (the one validity rule),
+  `buildIndex` / `buildOne` / `prepareIndex` / `publishIndex` /
   `writeIndexFile` (built lazily, one file per transcript), `pruneIndex`,
-  `loadIndex`, `contentTerms`, `searchIndex`, and the length-preserving case
+  `loadIndex`, `originalText` (one record, read at its position),
+  `contentTerms`, `searchIndex`, and the length-preserving case
   fold (`foldBytes`) that lets an offset in folded text mark the original.
 - `accounts.go`: `accounts()`, the accounts on the machine (name, config
   dir, projects dir), and `accountNames`.
@@ -221,8 +226,8 @@ go build -o asgotosession .    # plugin runs ./asgotosession from the repo root
 ./asgotosession -dump          # sessions as the popup would list them, no TTY
 ./asgotosession -dump -all     # include sessions whose directory is gone
 ./asgotosession -dump -query x # matches with scores
-./asgotosession -dump -grep x  # content matches: kind of turn and excerpt; the first line times build, load and search
-./asgotosession -index         # build the conversation index and exit (1 if any transcript failed)
+./asgotosession -dump -grep x  # content matches: kind of turn and excerpt; the first line times build, load, search and excerpts
+./asgotosession -index         # build the conversation index and exit (1 if any transcript or account failed)
 go vet ./... && go test ./...
 scripts/pty-check.py ./asgotosession   # end-to-end TUI check on a pty (python3 + pyte)
 herdr plugin link "$PWD"   # link does NOT run [[build]]; go build yourself
@@ -352,20 +357,33 @@ Keybinding (user config): `prefix+y` / `ctrl+alt+h` → `plugin_action`
   own, not merged into the fuzzy filter, and not remembered between
   openings. Terms are exact, case-insensitive substrings; every one must
   appear in the session, and a double-quoted phrase within one block. With
-  no terms (`hasTerms`) the list is the plain one. The border over the input
+  no terms (`contentTerms`, read through `hasQuery`) the list is the plain
+  one and never says `No matches`. The border over the input
   adds `[content]` and the placeholder says what is searched.
   - The index is built lazily: the first time the mode is used (or `-grep`,
     `-index`), never when the popup opens. One file per transcript in
     `<state dir>/index/<hash of the full transcript path>.idx`: a header
-    (`v1`, mtime, size, source path; valid while they match) and one record
+    (`v1`, mtime, size, source path; see validity below) and one record
     per block: line offset, block ordinal, kind (`u` typed by the user, `a`
     the assistant's text, `t` a tool block's URLs, ticket keys and PR numbers,
     never its body) and the text on one line. Search reads only the text
     field, flattened (every run of whitespace is one space, so a phrase
     matches across a line break; a tool block's tokens are walked in key
-    order). A build reads the transcript up to the size it had when it
-    started and checks it again before publishing through
-    `writeIndexFile`, which reports its errors (not `writeFileAtomic`).
+    order). A build reads the transcript up to the size it had when it was
+    opened and checks it again right before publishing through
+    `writeIndexFile`, which reports its errors (not `writeFileAtomic`): the
+    same file (`os.SameFile`) and no shorter, else it is read again.
+  - Validity is one rule, `indexUsable`, for the build and the load: an
+    index answers for its transcript when its header is the transcript as
+    it is now (same mtime and size), or when it covers at least what this
+    run's build accepted for it (`buildIndex` returns that header per
+    transcript) and no more than the transcript holds now (a session that
+    kept writing). A builder that finds an index in place usable against
+    its own (another builder read more) keeps it and drops its own. The
+    load reads only usable indexes: a transcript whose rebuild failed has no
+    accepted header, so an index left over from before it changed is never
+    searched; such sessions are counted (`convIndex.missing`) and said at
+    the foot and by `-dump -grep` (exit 1).
   - The popup builds in a goroutine that reports through a channel; each
     progress message re-dispatches the command that waits for the next.
     The progress goes in the foot's context slot (`indexing 312/920…`), not
@@ -373,17 +391,27 @@ Keybinding (user config): `prefix+y` / `ctrl+alt+h` → `plugin_action`
     case-folded, once per use of the mode, and searched there in a `tea.Cmd`
     after a 150 ms pause in typing. A result is taken only while its query,
     scope and index load (`searchKey`) are still the current ones; until
-    then the previous rows stay (a scope change drops them) and `enter` and
+    then the previous rows stay (a scope change drops them and what they
+    were for, whatever the query, so a scope that comes back around still
+    searches) and `enter` and
     `ctrl+y` do nothing. What counts as a term is `contentTerms` (a bare `"`
     is none; `~` is one).
   - Results are only sessions the list contains, newest first. The anchor
     is the block with most terms, the latest on a tie; the preview reads at
     most 1 MB on each side of its line (straight from its offset when a
-    huge line comes before), shows up to 20 turns on each side, paints the
+    huge line comes before; forward it stops at the budget, and a line that
+    does not fit is not read, so the turns after it are cut), returns a
+    read error to show it through `errorBlock`, shows up to 20 turns on
+    each side, paints the
     anchor from the index text (a `t` block as a dimmed `tool:` line, a
     long turn clipped around the match, the ordinal picking one of two
-    blocks in a line), marks the terms with `highlight`, and opens with the
-    anchor at the top (`rendered.anchor`, also from the render cache).
+    blocks in a line), marks the terms with `highlight` (found in the text
+    before the wrap, so a split phrase or URL stays marked on both lines,
+    and never in the `❯ `/`tool: ` prefix), and opens with the line of the
+    first match at the top (`rendered.anchor`, also from the render cache).
+  - `-dump -grep` with a query without terms (a bare `"`) is a usage error
+    (exit 2); its first line times the build, the load, the search and the
+    excerpts apart.
   - The index keeps conversation text after a transcript is deleted, until
     a build that may prune: only after every default projects dir was listed
     without error (never with `CLAUDE_PROJECTS_DIR`; `-dump -grep -here`,

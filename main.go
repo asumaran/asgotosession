@@ -49,9 +49,21 @@ func main() {
 		*query = flag.Arg(0)
 	}
 
+	opts := options{all: *all, here: *here, dir: paneCwd(), query: *query}
+	if *grep != "" {
+		opts.content, opts.query = true, *grep
+	}
+	// The modes that print no live state never ask herdr which sessions are
+	// live (a call that may wait 5 seconds).
+	if *index {
+		os.Exit(indexMain(os.Stdout, os.Stderr))
+	}
+	if *dump && opts.content {
+		os.Exit(grepMain(os.Stdout, os.Stderr, opts))
+	}
+
 	start := time.Now()
-	accts := accounts()
-	sessions, err := loadSessions(accts, cacheFile(accts))
+	accts, sessions, prune, err := loadAll()
 	loadErr := ""
 	if err != nil {
 		loadErr = err.Error()
@@ -59,29 +71,7 @@ func main() {
 	if inHerdr() {
 		markLive(sessions, liveSessions(herdrRun))
 	}
-	// The index may drop the files of deleted transcripts only after every
-	// default projects dir was listed in full.
-	prune := os.Getenv("CLAUDE_PROJECTS_DIR") == "" && err == nil
-	opts := options{all: *all, here: *here, dir: paneCwd(), query: *query, prune: prune}
-	if *grep != "" {
-		opts.content, opts.query = true, *grep
-	}
-
-	if *index {
-		if err != nil {
-			fmt.Fprintln(os.Stderr, "asgotosession:", err)
-		}
-		os.Exit(runIndex(os.Stdout, os.Stderr, sessions, prune))
-	}
-	if *dump && opts.content {
-		if err != nil {
-			fmt.Fprintln(os.Stderr, "asgotosession:", err)
-			if len(sessions) == 0 {
-				os.Exit(1)
-			}
-		}
-		os.Exit(runGrep(os.Stdout, os.Stderr, sessions, opts))
-	}
+	opts.prune = prune
 	if *dump {
 		if err != nil {
 			fmt.Fprintln(os.Stderr, "asgotosession:", err)
@@ -105,6 +95,43 @@ func main() {
 			os.Exit(1)
 		}
 	}
+}
+
+// loadAll lists the sessions of every account, and says whether the index
+// may drop the files of deleted transcripts: only after every default
+// projects dir was listed in full.
+func loadAll() ([]account, []*session, bool, error) {
+	accts := accounts()
+	sessions, err := loadSessions(accts, cacheFile(accts))
+	return accts, sessions, os.Getenv("CLAUDE_PROJECTS_DIR") == "" && err == nil, err
+}
+
+// indexMain is -index: the sessions are listed and indexed. An account that
+// could not be listed is reported and makes the exit status 1, after what
+// was listed is indexed all the same.
+func indexMain(w, errw io.Writer) int {
+	_, sessions, prune, err := loadAll()
+	if err != nil {
+		fmt.Fprintln(errw, "asgotosession:", err)
+	}
+	code := runIndex(w, errw, sessions, prune)
+	if err != nil {
+		return 1
+	}
+	return code
+}
+
+// grepMain is -dump -grep: the sessions are listed and searched.
+func grepMain(w, errw io.Writer, opts options) int {
+	_, sessions, prune, err := loadAll()
+	if err != nil {
+		fmt.Fprintln(errw, "asgotosession:", err)
+		if len(sessions) == 0 {
+			return 1
+		}
+	}
+	opts.prune = prune
+	return runGrep(w, errw, sessions, opts)
 }
 
 // runDump prints what the popup would list, without a TTY. With -query it
@@ -163,7 +190,7 @@ func runDump(w io.Writer, sessions []*session, accts []account, opts options, to
 // The exit code is 1 when any failed.
 func runIndex(w, errw io.Writer, sessions []*session, prune bool) int {
 	start := time.Now()
-	built, errs := buildIndex(indexDir(), sessions, progressTo(errw))
+	built, _, errs := buildIndex(indexDir(), sessions, progressTo(errw))
 	pruned := 0
 	if prune {
 		pruned, _ = pruneIndex(indexDir(), sessions)
@@ -182,9 +209,16 @@ func runIndex(w, errw io.Writer, sessions []*session, prune bool) int {
 // runGrep is -dump -grep: the sessions of the scope whose conversation has
 // the query, newest first, each with the kind and an excerpt of the turn that
 // matched best. What is missing from the index is built first (progress and
-// errors on stderr); the first line times the build, the load and the search
-// apart.
+// errors on stderr); the first line times the build, the load, the search and
+// the excerpts apart. A query without terms (a bare ") searches nothing: it
+// is a usage error, exit 2. A session that could not be indexed was not
+// searched: it is reported and the exit status is 1.
 func runGrep(w, errw io.Writer, sessions []*session, opts options) int {
+	terms := contentTerms(opts.query)
+	if len(terms) == 0 {
+		fmt.Fprintf(errw, "asgotosession: -grep %q has nothing to search for\n", opts.query)
+		return 2
+	}
 	home, now := homeDir(), time.Now()
 	opts = opts.resolved()
 	var here []string
@@ -199,7 +233,7 @@ func runGrep(w, errw io.Writer, sessions []*session, opts options) int {
 	visible := visibleSessions(sessions, opts.all, here)
 
 	t0 := time.Now()
-	built, errs := buildIndex(indexDir(), visible, progressTo(errw))
+	built, heads, errs := buildIndex(indexDir(), visible, progressTo(errw))
 	if opts.prune && !opts.here {
 		_, _ = pruneIndex(indexDir(), sessions)
 	}
@@ -207,33 +241,38 @@ func runGrep(w, errw io.Writer, sessions []*session, opts options) int {
 		fmt.Fprintln(errw, "asgotosession:", e)
 	}
 	t1 := time.Now()
-	ix := loadIndex(indexDir(), visible)
+	ix := loadIndex(indexDir(), visible, heads)
 	t2 := time.Now()
 	hits := searchIndex(ix, visible, opts.query)
 	t3 := time.Now()
+	texts := make([]string, len(hits))
+	for i, h := range hits {
+		if texts[i] = originalText(indexDir(), h.s.file, h.anchor); texts[i] == "" {
+			texts[i] = h.anchor.text
+		}
+	}
+	t4 := time.Now()
 
-	fmt.Fprintf(w, "grep %q: %d of %d sessions (scope: %s), built %d in %s, loaded in %s, searched in %s\n",
-		opts.query, len(hits), len(visible), scope, built,
-		t1.Sub(t0).Round(100*time.Microsecond), t2.Sub(t1).Round(100*time.Microsecond), t3.Sub(t2).Round(100*time.Microsecond))
+	round := func(d time.Duration) time.Duration { return d.Round(100 * time.Microsecond) }
+	fmt.Fprintf(w, "grep %q: %d of %d sessions (scope: %s), built %d in %s, loaded in %s, searched in %s, excerpts in %s\n",
+		opts.query, len(hits), len(visible), scope, built, round(t1.Sub(t0)), round(t2.Sub(t1)), round(t3.Sub(t2)), round(t4.Sub(t3)))
 	accW := 1
 	for _, h := range hits {
 		accW = max(accW, len(h.s.account))
 	}
-	terms := contentTerms(opts.query)
-	for _, h := range hits {
+	for i, h := range hits {
 		acct := h.s.account
 		if acct == "" {
 			acct = "-"
 		}
 		fmt.Fprintf(w, "%s  %-*s  %4s  %-50s %s\n", h.s.id, accW, acct, compactAge(h.s.last, now),
 			truncate(h.s.label(), 50), tildePath(h.s.cwd, home))
-		text := originalText(indexDir(), h.s.file, h.anchor.off, h.anchor.ord)
-		if text == "" {
-			text = h.anchor.text
-		}
-		fmt.Fprintf(w, "    %c  %s\n", h.anchor.kind, excerpt(text, terms, 60))
+		fmt.Fprintf(w, "    %c  %s\n", h.anchor.kind, excerpt(texts[i], terms, 60))
 	}
-	if len(errs) > 0 {
+	if ix.missing > 0 {
+		fmt.Fprintf(errw, "asgotosession: %s could not be indexed; their conversations were not searched\n", countOf(ix.missing, "session"))
+	}
+	if len(errs) > 0 || ix.missing > 0 {
 		return 1
 	}
 	return 0

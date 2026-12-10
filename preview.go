@@ -56,7 +56,7 @@ func renderPreviewCmd(s session, key string, width int) tea.Cmd {
 
 func renderAnchoredCmd(s session, h contentHit, terms []string, key string, width int) tea.Cmd {
 	return func() tea.Msg {
-		text := originalText(indexDir(), s.file, h.anchor.off, h.anchor.ord)
+		text := originalText(indexDir(), s.file, h.anchor)
 		if text == "" {
 			text = h.anchor.text // the index moved on: the folded text still says where
 		}
@@ -238,7 +238,10 @@ type lineAt struct {
 // that line included, and reports whether anything was left out on each
 // side. Seeking back lands mid-line, so the partial line is dropped; when
 // that line runs past off (one huge line before the anchor), reading starts
-// at off itself.
+// at off itself. Forward, reading stops at off+anchorWindow (the anchor line
+// gets the window whatever its size): a line that does not fit is not
+// loaded, and is said as cut. A read error other than the end of the file is
+// returned.
 func readAround(file string, off int64) (lines []lineAt, cutBefore, cutAfter bool, err error) {
 	f, err := os.Open(file)
 	if err != nil {
@@ -252,7 +255,10 @@ func readAround(file string, off int64) (lines []lineAt, cutBefore, cutAfter boo
 	br := bufio.NewReaderSize(f, 256*1024)
 	pos := start
 	if start > 0 {
-		partial, _ := br.ReadBytes('\n')
+		partial, rerr := br.ReadBytes('\n')
+		if rerr != nil && rerr != io.EOF {
+			return nil, false, false, rerr
+		}
 		pos += int64(len(partial))
 		cutBefore = true
 		if pos > off {
@@ -264,17 +270,46 @@ func readAround(file string, off int64) (lines []lineAt, cutBefore, cutAfter boo
 		}
 	}
 	for {
-		if pos > off && pos >= off+anchorWindow {
+		limit := int64(anchorWindow)
+		if pos >= off {
+			limit = off + anchorWindow - pos
+		}
+		if limit <= 0 {
 			_, perr := br.Peek(1)
+			if perr != nil && perr != io.EOF {
+				return nil, false, false, perr
+			}
 			return lines, cutBefore, perr == nil, nil
 		}
-		line, rerr := br.ReadBytes('\n')
+		line, fits, rerr := readLineMax(br, limit)
+		if !fits {
+			return lines, cutBefore, true, nil // the rest of that line is never read
+		}
 		if len(line) > 0 {
 			lines = append(lines, lineAt{off: pos, data: line})
 			pos += int64(len(line))
 		}
-		if rerr != nil {
+		if rerr == io.EOF {
 			return lines, cutBefore, false, nil
+		}
+		if rerr != nil {
+			return nil, false, false, rerr
+		}
+	}
+}
+
+// readLineMax reads one line, its newline included, of at most limit bytes.
+// A longer one is not read past limit: fits is false and the line is
+// dropped.
+func readLineMax(br *bufio.Reader, limit int64) (line []byte, fits bool, err error) {
+	for {
+		chunk, err := br.ReadSlice('\n')
+		if int64(len(line)+len(chunk)) > limit {
+			return nil, false, nil
+		}
+		line = append(line, chunk...)
+		if err != bufio.ErrBufferFull {
+			return line, true, err
 		}
 	}
 }
@@ -285,7 +320,8 @@ func readAround(file string, off int64) (lines []lineAt, cutBefore, cutAfter boo
 // what the turns of the transcript cannot: a tool block (only its URLs, keys
 // and PR numbers), the right one of two blocks in a line, and a long turn
 // clipped around the match instead of from its start. The terms are marked.
-// It returns the content and the line the anchor starts on.
+// It returns the content and the line it opens on: the display line of the
+// anchor's first match, so the marked term is on screen in a short pane.
 func renderAnchored(s *session, anchor record, text string, terms []string, width int) (string, int) {
 	lines, cutBefore, cutAfter, err := readAround(s.file, anchor.off)
 	if err != nil {
@@ -293,8 +329,8 @@ func renderAnchored(s *session, anchor record, text string, terms []string, widt
 	}
 	var before, after []turn
 	for _, l := range lines {
-		for _, b := range lineBlocks(l.data) {
-			if b.kind == 't' || (l.off == anchor.off && b.ord == anchor.ord) {
+		for _, b := range parseLine(l.data, false) { // tool blocks are not shown
+			if l.off == anchor.off && b.ord == anchor.ord {
 				continue
 			}
 			t := turn{user: b.kind == 'u', text: clip(b.text)}
@@ -319,8 +355,9 @@ func renderAnchored(s *session, anchor record, text string, terms []string, widt
 	for _, t := range before {
 		b.WriteString(renderTurn(t, width) + "\n\n")
 	}
-	line := strings.Count(b.String(), "\n")
-	b.WriteString(renderHit(anchor.kind, text, terms, width))
+	hit, at := renderHit(anchor.kind, text, terms, width)
+	line := strings.Count(b.String(), "\n") + at
+	b.WriteString(hit)
 	for _, t := range after {
 		b.WriteString("\n\n" + renderTurn(t, width))
 	}
@@ -340,22 +377,52 @@ func renderTurn(t turn, width int) string {
 
 // renderHit is the block a search matched, from its index text: a turn of
 // the user or of the assistant, or a tool block's tokens, dimmed. A long one
-// is clipped around its first match. Every line marks the terms in it
-// (highlight.go), over the style the turn already has.
-func renderHit(kind byte, text string, terms []string, width int) string {
+// is clipped around its first match. The terms are found in the text before
+// it is wrapped, so a phrase or a URL that the wrap splits stays marked on
+// both lines, and never in the prefix (❯, tool:) the preview adds. It also
+// returns the line of the first match within the block (0 without one).
+func renderHit(kind byte, text string, terms []string, width int) (string, int) {
 	text = excerpt(text, terms, previewTurnRunes)
-	base := lipgloss.NewStyle()
+	prefix, base := "", lipgloss.NewStyle()
 	switch kind {
 	case 'u':
-		text, base = "❯ "+text, stUser
+		prefix, base = "❯ ", stUser
 	case 't':
-		text, base = "tool: "+text, stDim
+		prefix, base = "tool: ", stDim
 	}
-	lines := strings.Split(wrapText(text, width), "\n")
-	for i, l := range lines {
-		lines[i] = highlight(l, termSpans(l, terms), base)
+	src := prefix + text
+	marked := map[int]bool{}
+	first := -1
+	for _, i := range termSpans(text, terms) {
+		marked[len(prefix)+i] = true
+		if first < 0 || len(prefix)+i < first {
+			first = len(prefix) + i
+		}
 	}
-	return strings.Join(lines, "\n")
+	lines := strings.Split(wrapText(src, width), "\n")
+	at, cur := 0, 0
+	for li, l := range lines {
+		start := strings.Index(src[cur:], l)
+		if start < 0 {
+			// Not a piece of the text (it never happens with flat text):
+			// mark what this line holds on its own.
+			lines[li] = highlight(l, termSpans(l, terms), base)
+			continue
+		}
+		start += cur
+		var idx []int
+		for k := range len(l) {
+			if marked[start+k] {
+				idx = append(idx, k)
+			}
+		}
+		if first >= start && first < start+len(l) {
+			at = li
+		}
+		lines[li] = highlight(l, idx, base)
+		cur = start + len(l)
+	}
+	return strings.Join(lines, "\n"), at
 }
 
 // styleLines styles a block line by line: lipgloss pads a multi-line block to
