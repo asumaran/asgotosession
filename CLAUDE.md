@@ -361,8 +361,10 @@ Keybinding (user config): `prefix+y` / `ctrl+alt+h` → `plugin_action`
     per block: line offset, block ordinal, kind (`u` typed by the user, `a`
     the assistant's text, `t` a tool block's URLs, ticket keys and PR numbers,
     never its body) and the text on one line. Search reads only the text
-    field. A build reads the transcript up to the size it had when it
-    started and checks mtime and size again before publishing through
+    field, flattened (every run of whitespace is one space, so a phrase
+    matches across a line break; a tool block's tokens are walked in key
+    order). A build reads the transcript up to the size it had when it
+    started and checks it again before publishing through
     `writeIndexFile`, which reports its errors (not `writeFileAtomic`).
   - The popup builds in a goroutine that reports through a channel; each
     progress message re-dispatches the command that waits for the next.
@@ -371,7 +373,9 @@ Keybinding (user config): `prefix+y` / `ctrl+alt+h` → `plugin_action`
     case-folded, once per use of the mode, and searched there in a `tea.Cmd`
     after a 150 ms pause in typing. A result is taken only while its query,
     scope and index load (`searchKey`) are still the current ones; until
-    then the previous rows stay and `enter` does nothing.
+    then the previous rows stay (a scope change drops them) and `enter` and
+    `ctrl+y` do nothing. What counts as a term is `contentTerms` (a bare `"`
+    is none; `~` is one).
   - Results are only sessions the list contains, newest first. The anchor
     is the block with most terms, the latest on a tie; the preview reads at
     most 1 MB on each side of its line (straight from its offset when a
@@ -382,8 +386,13 @@ Keybinding (user config): `prefix+y` / `ctrl+alt+h` → `plugin_action`
     anchor at the top (`rendered.anchor`, also from the render cache).
   - The index keeps conversation text after a transcript is deleted, until
     a build that may prune: only after every default projects dir was listed
-    without error (never with `CLAUDE_PROJECTS_DIR`, never under `-here`),
-    and only files whose transcript is neither listed nor on disk.
+    without error (never with `CLAUDE_PROJECTS_DIR`; `-dump -grep -here`,
+    which builds only that scope, does not prune either), and only files
+    whose transcript is neither listed nor on disk, plus temporary files a
+    killed build left over an hour ago. A transcript that grew while it was
+    indexed is published as the prefix that was read (transcripts only
+    grow), under that size's header, so the next build catches up; only one
+    that got shorter is retried and then reported.
 - **Keys vs. filter**: every printable key filters, so `q` quits only while
   the filter is empty. `ctrl+a` and `ctrl+f` are intercepted before the
   textinput (which would treat them as line-start and caret-forward).

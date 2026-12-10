@@ -18,6 +18,7 @@ import (
 var (
 	keyCtrlF = tea.KeyPressMsg{Code: 'f', Mod: tea.ModCtrl}
 	keyUp    = tea.KeyPressMsg{Code: tea.KeyUp}
+	keyCtrlY = tea.KeyPressMsg{Code: 'y', Mod: tea.ModCtrl}
 )
 
 // step feeds one message and returns the command it led to.
@@ -174,8 +175,11 @@ func TestScopeChangeSearchesAgain(t *testing.T) {
 	if !m.all || !m.pending() {
 		t.Fatalf("a scope change leaves the search pending: all %v, pending %v", m.all, m.pending())
 	}
-	m, _ = step(m, searchDoneMsg{key: before, hits: nil})
-	if rowIDs(m) != "s1,s2" {
+	if len(m.rows) != 0 || !strings.Contains(ansi.Strip(m.leftColumn()), "Searching…") {
+		t.Errorf("a scope change drops the old scope's rows: %s", rowIDs(m))
+	}
+	m, _ = step(m, searchDoneMsg{key: before, hits: []contentHit{{s: sessions[0]}}})
+	if len(m.rows) != 0 {
 		t.Errorf("the old scope's result was taken: %s", rowIDs(m))
 	}
 	m = settle(t, m, cmd, ready)
@@ -358,5 +362,32 @@ func TestPreviewLandsOnTheHit(t *testing.T) {
 	}
 	if m.prevVP.YOffset() != r.anchor || m.prevVP.AtBottom() {
 		t.Errorf("from the cache the preview opens on the hit too: offset %d, anchor %d", m.prevVP.YOffset(), r.anchor)
+	}
+}
+
+// TestPendingRowsAreNotCopied: ctrl+y waits for the search like enter does.
+func TestPendingRowsAreNotCopied(t *testing.T) {
+	sessions := contentFixture(t)
+	t.Setenv("ASGOTOSESSION_CLIPBOARD", "true")
+	m := newModel(sessions, "", options{query: "needle", content: true})
+	m = settle(t, m, m.Init(), ready)
+	m, _ = step(m, typed("s")[0])
+	_, cmd := step(m, keyCtrlY)
+	if msg, ok := cmd().(flashErrMsg); !ok || !strings.Contains(string(msg), "nothing to copy") {
+		t.Errorf("ctrl+y on a pending search copied: %#v", msg)
+	}
+}
+
+// TestContentQueryWithoutTerms: a bare quote searches nothing and keeps the
+// plain list; a bare ~ is a term in content search.
+func TestContentQueryWithoutTerms(t *testing.T) {
+	sessions := contentFixture(t)
+	m := newModel(sessions, "", options{query: `"`, content: true})
+	if m.searching() || rowIDs(m) != "s1,s2" {
+		t.Errorf("a bare quote: searching %v, rows %s", m.searching(), rowIDs(m))
+	}
+	m.ti.SetValue("~")
+	if !m.searching() {
+		t.Error("~ is a term for content search")
 	}
 }

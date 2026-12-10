@@ -300,11 +300,14 @@ func (m *model) workOutHere() {
 
 func (m *model) applyFilter() {
 	q := m.ti.Value()
-	if m.searching() {
+	switch {
+	case m.searching():
 		// The rows of the last search stay until the next one is in; enter
-		// waits for it (pending).
+		// and ctrl+y wait for it (pending).
 		m.rows = m.hitRows
-	} else {
+	case m.content:
+		m.rows = filterSessions(m.visible(), "", m.home) // no terms: the plain list
+	default:
 		m.rows = filterSessions(m.visible(), q, m.home)
 	}
 	m.cursor = 0
@@ -419,6 +422,9 @@ func (m *model) setOption(id string, v int) tea.Cmd {
 		m.workOutHere()
 	}
 	saveSetting(stateDir(), "scope", map[string]string{scopeHere: "here", scopeAll: "everywhere", scopeMissing: "missing"}[name])
+	if m.searching() {
+		m.hitRows = nil // the old scope's rows: the list says it is searching
+	}
 	m.syncHelp()
 	m.refilter(true)
 	m.renderList()
@@ -451,8 +457,9 @@ func (m *model) wantKey() searchKey {
 }
 
 // searching reports whether the list is a content search result: the mode
-// is on and the query has terms. Without terms the list is the plain one.
-func (m *model) searching() bool { return m.content && hasTerms(m.ti.Value()) }
+// is on and the query has terms as content search reads them
+// (contentTerms). Without terms the list is the plain one.
+func (m *model) searching() bool { return m.content && len(contentTerms(m.ti.Value())) > 0 }
 
 // pending reports whether the rows are not yet the result of the query as it
 // is: the index is being built, or the search has not come back.
@@ -844,8 +851,9 @@ func (m model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	case key.Matches(msg, m.keys.Content):
 		return m, m.setOption("search", nextValue(m.options(), "search"))
 	case key.Matches(msg, m.keys.Copy):
-		// The id is what `claude --resume` takes.
-		if s := m.current(); s != nil {
+		// The id is what `claude --resume` takes. A row of a search that is
+		// not the query's yet is not copied.
+		if s := m.current(); s != nil && !m.pending() {
 			return m, copyCmd("asgotosession", "", s.id)
 		}
 		return m, copyCmd("asgotosession", "", "")

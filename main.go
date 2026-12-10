@@ -188,8 +188,13 @@ func runGrep(w, errw io.Writer, sessions []*session, opts options) int {
 	home, now := homeDir(), time.Now()
 	opts = opts.resolved()
 	var here []string
+	scope := opts.scopeName()
 	if opts.here {
-		here = hereRoots(opts.dir).roots
+		sc := hereRoots(opts.dir)
+		here = sc.roots
+		if sc.worktrees > 0 {
+			scope += " +worktrees"
+		}
 	}
 	visible := visibleSessions(sessions, opts.all, here)
 
@@ -208,7 +213,7 @@ func runGrep(w, errw io.Writer, sessions []*session, opts options) int {
 	t3 := time.Now()
 
 	fmt.Fprintf(w, "grep %q: %d of %d sessions (scope: %s), built %d in %s, loaded in %s, searched in %s\n",
-		opts.query, len(hits), len(visible), opts.scopeName(), built,
+		opts.query, len(hits), len(visible), scope, built,
 		t1.Sub(t0).Round(100*time.Microsecond), t2.Sub(t1).Round(100*time.Microsecond), t3.Sub(t2).Round(100*time.Microsecond))
 	accW := 1
 	for _, h := range hits {

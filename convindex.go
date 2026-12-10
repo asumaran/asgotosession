@@ -38,9 +38,11 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 	"unicode"
 	"unicode/utf8"
 )
@@ -48,7 +50,8 @@ import (
 const (
 	indexVersion      = "v1"
 	indexMaxTokens    = 256 // tokens a tool block contributes at most
-	indexBuildRetries = 3   // a transcript that keeps changing while indexed is an error
+	indexBuildRetries = 3   // a transcript rewritten (shorter) while indexed this many times is an error
+	staleTmpAge       = time.Hour
 )
 
 // indexDir is where the index files live.
@@ -171,8 +174,15 @@ func toolTokens(raw json.RawMessage) string {
 				walk(e)
 			}
 		case map[string]any:
-			for _, e := range v {
-				walk(e)
+			// In key order: with the cap, map order would keep another
+			// subset of tokens on every build.
+			keys := make([]string, 0, len(v))
+			for k := range v {
+				keys = append(keys, k)
+			}
+			sort.Strings(keys)
+			for _, k := range keys {
+				walk(v[k])
 			}
 		}
 	}
@@ -180,20 +190,18 @@ func toolTokens(raw json.RawMessage) string {
 	return strings.Join(out, " ")
 }
 
-// flatText puts a block's text on one line: control characters (tabs and
-// newlines among them) become spaces, the rest is kept as it is.
+// flatText puts a block's text on one line: every run of whitespace or
+// control characters (tabs and newlines among them) becomes one space, so a
+// phrase matches across a line break.
 func flatText(s string) string {
-	return strings.TrimSpace(strings.Map(func(r rune) rune {
-		if r < 0x20 || r == 0x7f {
-			return ' '
-		}
-		return r
-	}, s))
+	return strings.Join(strings.FieldsFunc(s, func(r rune) bool {
+		return unicode.IsSpace(r) || r < 0x20 || r == 0x7f
+	}), " ")
 }
 
 // ---- building ----
 
-var errChanged = errors.New("kept changing while it was indexed")
+var errChanged = errors.New("was rewritten while it was indexed")
 
 // indexValid reports whether the index file of a transcript was built from
 // the transcript as it is now (same path, mtime and size).
@@ -246,9 +254,12 @@ func indexTranscript(file string, size int64) ([]byte, error) {
 
 // buildOne makes the index of one transcript valid: nothing to do when it
 // already is (false), else it is built and published (true). The transcript
-// is read up to the size it had when the build started, and its mtime and
-// size are checked again before the file is published: a session that grew
-// meanwhile is read again, up to indexBuildRetries times.
+// is read up to the size it had when the build started, and checked again
+// before the file is published. A transcript only grows while its session
+// runs, so one that grew meanwhile still has what was read as its prefix:
+// that is published, under the header of what was read, and the next build
+// sees the difference and catches up. One that got shorter was rewritten:
+// it is read again, up to indexBuildRetries times.
 func buildOne(dir, file string) (bool, error) {
 	for range indexBuildRetries {
 		st, err := os.Stat(file)
@@ -268,7 +279,7 @@ func buildOne(dir, file string) (bool, error) {
 			if err != nil {
 				return err
 			}
-			if now.Size() != st.Size() || !now.ModTime().Equal(st.ModTime()) {
+			if now.Size() < st.Size() {
 				return errChanged
 			}
 			return nil
@@ -375,6 +386,16 @@ func pruneIndex(dir string, sessions []*session) (int, error) {
 	n := 0
 	for _, e := range entries {
 		name := e.Name()
+		if !e.IsDir() && strings.HasPrefix(name, ".tmp-") {
+			// A build that was killed mid-write leaves its temporary file,
+			// conversation text and all; a live one is younger than this.
+			if info, err := e.Info(); err == nil && time.Since(info.ModTime()) > staleTmpAge {
+				if os.Remove(filepath.Join(dir, name)) == nil {
+					n++
+				}
+			}
+			continue
+		}
 		if e.IsDir() || !strings.HasSuffix(name, ".idx") || keep[name] {
 			continue
 		}
@@ -543,7 +564,7 @@ func contentTerms(q string) []string {
 			} else {
 				t, q = q[1:], ""
 			}
-			t = strings.TrimSpace(t)
+			t = strings.Join(strings.Fields(t), " ") // as the index flattens it
 		} else {
 			end := strings.IndexAny(q, " \t\"")
 			if end < 0 {

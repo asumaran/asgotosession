@@ -330,3 +330,90 @@ func TestExcerpt(t *testing.T) {
 		t.Error("a short text is kept whole")
 	}
 }
+
+// TestToolTokensAreStable: past the cap, the same payload keeps the same
+// tokens, whatever the map order.
+func TestToolTokensAreStable(t *testing.T) {
+	payload := map[string]any{}
+	for i := range 600 {
+		payload["k"+strconv.Itoa(i)] = "see https://x.dev/" + strconv.Itoa(i)
+	}
+	raw, _ := json.Marshal(payload)
+	first := toolTokens(raw)
+	for range 20 {
+		if toolTokens(raw) != first {
+			t.Fatal("the tokens kept depend on map order")
+		}
+	}
+	if n := len(strings.Fields(first)); n != indexMaxTokens {
+		t.Errorf("tokens = %d, want the cap %d", n, indexMaxTokens)
+	}
+}
+
+// TestPhraseAcrossALineBreak: the index flattens whitespace runs, and so does
+// a quoted phrase.
+func TestPhraseAcrossALineBreak(t *testing.T) {
+	dir := sandboxIndex(t)
+	s := ixTranscript(t, t.TempDir(), "s", ixAssistant([]any{textBlock("see the\n\n  fix below")}))
+	buildIndex(dir, []*session{s}, nil)
+	ix := loadIndex(dir, []*session{s})
+	for _, q := range []string{`"the fix"`, `"the   fix"`} {
+		if len(searchIndex(ix, []*session{s}, q)) != 1 {
+			t.Errorf("%s does not match across the line break", q)
+		}
+	}
+}
+
+// TestGrowingTranscriptIsIndexed: a session that keeps writing while it is
+// indexed gets the prefix that was read, not an error.
+func TestGrowingTranscriptIsIndexed(t *testing.T) {
+	dir := sandboxIndex(t)
+	var lines []string
+	for i := range 3000 {
+		lines = append(lines, ixUser("early prompt "+strconv.Itoa(i)))
+	}
+	s := ixTranscript(t, t.TempDir(), "s", lines...)
+	stop := make(chan struct{})
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		f, _ := os.OpenFile(s.file, os.O_APPEND|os.O_WRONLY, 0)
+		defer f.Close()
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+				f.WriteString(ixUser("late prompt") + "\n")
+			}
+		}
+	}()
+	_, err := buildOne(dir, s.file)
+	close(stop)
+	<-done
+	if err != nil {
+		t.Fatalf("a growing transcript is an error: %v", err)
+	}
+	if hits := searchIndex(loadIndex(dir, []*session{s}), []*session{s}, "early prompt 2999"); len(hits) != 1 {
+		t.Error("the prefix that was read is searchable")
+	}
+}
+
+// TestPruneDropsStaleTemporaryFiles: a killed build's temporary file goes
+// after an hour; a fresh one (a build running now) stays.
+func TestPruneDropsStaleTemporaryFiles(t *testing.T) {
+	dir := sandboxIndex(t)
+	os.MkdirAll(dir, 0o755)
+	old, fresh := filepath.Join(dir, ".tmp-old"), filepath.Join(dir, ".tmp-fresh")
+	os.WriteFile(old, []byte("x"), 0o644)
+	os.WriteFile(fresh, []byte("x"), 0o644)
+	past := time.Now().Add(-2 * time.Hour)
+	os.Chtimes(old, past, past)
+	pruneIndex(dir, nil)
+	if _, err := os.Stat(old); !os.IsNotExist(err) {
+		t.Error("a stale temporary file is pruned")
+	}
+	if _, err := os.Stat(fresh); err != nil {
+		t.Error("a fresh temporary file stays")
+	}
+}
