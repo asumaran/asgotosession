@@ -1,3 +1,16 @@
+## v0.15.0 (2026-12-10)
+
+* fix(search): one index validity rule, bounded preview reads, scope round trips (ea42191)
+* fix(search): index growing sessions, stable tokens, phrases across lines (42f6c60)
+* feat(search): find a session by what was said in its conversation (9b27d98)
+* fix(resume): name a non-personal account even alone and recheck liveness on enter (8553fa5)
+* fix(sessions): resume the chosen row, harden accounts, cache and here roots (be43a6f)
+* fix(scan): key seen cwds by their raw spelling and read cwd on every line (cd88cc3)
+* fix(sessions): keep a partial load error at the foot, on one line (e356e91)
+* feat(sessions): list every account, -here by every recorded dir, resume with the session's account (ce4e756)
+* feat(scan): collect every top-level cwd a transcript recorded (f7de575)
+* refactor(shared): move the transcript reader to sessiontitle.go (2dbf6f4)
+
 ## v0.14.0 (2026-09-24)
 
 * feat(ui): move the context to the foot next to the panel key (6951099)
