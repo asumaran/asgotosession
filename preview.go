@@ -52,9 +52,10 @@ type turn struct {
 	text string
 }
 
-// previewHeader is the instant block above the conversation: it comes from
-// what the list already knows, so it is there before the transcript is read,
-// and it stays put while the conversation scrolls. rightLines puts one blank
+// previewHeader is the instant block above the conversation: title,
+// directory, then the account (when not personal), branch, date and id. It
+// comes from what the list already knows, so it is there before the
+// transcript is read, and it stays put while the conversation scrolls. rightLines puts one blank
 // line under it, as in every tool of the family with a header.
 func previewHeader(s *session, width int, home string) string {
 	lines := []string{stHeader.Render(truncate(s.label(), width))}
@@ -66,6 +67,9 @@ func previewHeader(s *session, width int, home string) string {
 	meta := s.last.Format("02/01 15:04") + " · " + s.id
 	if s.branch != "" {
 		meta = s.branch + " · " + meta
+	}
+	if s.account != "" && s.account != personalAccount {
+		meta = s.account + " · " + meta
 	}
 	lines = append(lines, stDim.Render(truncate(meta, width)))
 	if s.pane != "" {

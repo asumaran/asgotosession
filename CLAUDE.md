@@ -9,8 +9,8 @@ sessions and resumes the chosen one in the herdr space of its directory. Open,
 pick, exit: same lifecycle and look as `asgotonotes`, `asgotopr` and `asgoto`,
 which this repo is modeled on. It started as the Go port of a bash + fzf
 script; what it lists is the rule under Data source: every top-level
-transcript that recorded a `cwd`, whose directory still exists unless the
-scope includes the missing ones.
+transcript of every account that recorded a `cwd`, whose directory still
+exists unless the scope includes the missing ones.
 
 It only reads the transcripts. What it writes is its own: its settings (the
 panel's option and the list size) and its cache. The only things it runs are
@@ -22,14 +22,20 @@ attaches the `asgotosession-<os>-<arch>` binaries (macOS and Linux, arm64 and am
 
 ## Data source
 
-`~/.claude/projects/<project>/<session id>.jsonl` (override:
-`CLAUDE_PROJECTS_DIR`), written by Claude Code, one JSON object per line,
-compact (no space after `:`). Only files at that depth are sessions; deeper
-ones are subagent transcripts. What is read from each:
+`<account dir>/projects/<project>/<session id>.jsonl`, written by Claude
+Code, one JSON object per line, compact (no space after `:`). The accounts
+(`accounts.go`) are `~/.claude` (`personal`) and every `~/.claude-<name>` with
+a `projects/` dir, found on disk, no fixed list; a session belongs to the
+account whose dir holds its transcript, whatever repo it ran in. The override
+`CLAUDE_PROJECTS_DIR` is one account without a name or a config dir. Only
+files at that depth are sessions; deeper ones are subagent transcripts. What
+is read from each:
 
-- `cwd`: the FIRST `"cwd":"…"` in the file, the directory Claude Code resumes
-  from. A transcript without one never got past its first frame and is left
-  out. `gitBranch` comes from the same line.
+- `cwd`: the line's own (top-level) `"cwd":"…"`, never one nested in a tool
+  input or an attachment. The FIRST one is the directory Claude Code resumes
+  from; a transcript without one never got past its first frame and is left
+  out. `gitBranch` comes from the same line. Every distinct cwd, first seen
+  first, is kept as the session's `dirs` (`-here` and the filter use them).
 - Title: a `{"type":"custom-title"` line always wins; otherwise the LAST
   `{"type":"ai-title"` line.
 - First prompt: the first `user` message, not a sidechain, whose text does not
@@ -50,19 +56,26 @@ are split by concern:
 
 - `main.go`: flags (`-version`, `-dump`, `-all`, `-here`, `-query`, the
   internal `-await-focus`), `tea.NewProgram`, post-quit `runResume`, `runDump`
-  (it writes to an `io.Writer`, so the tests read what `-dump` prints).
-- `sessions.go`: `loadSessions` (parallel scan + disk cache),
-  `visibleSessions`, `markLive`, `stateDir()`.
+  (it writes to an `io.Writer`, so the tests read what `-dump` prints; its
+  first line counts the accounts and each row names its account).
+- `accounts.go`: `accounts()`, the accounts on the machine (name, config
+  dir, projects dir), and `accountNames`.
+- `sessions.go`: `loadSessions` (every account in one parallel scan, one
+  cache read and one write), `cacheFile`, `visibleSessions`, `workedIn`,
+  `markLive`, `stateDir()`.
+- `hereroots.go`: `hereRoots`, what "this dir" covers: the directory, its
+  canonical path, and at a main checkout's root its live worktrees (git, run
+  once with a timeout).
 - `sessiontitle.go`: what a transcript says about its session:
   `projectsDir` (`CLAUDE_PROJECTS_DIR`), `scanTranscript` (raw-byte line
-  matching: first cwd and branch, custom title over the latest ai title, first
-  typed prompt), `transcriptPath` and `readTranscript` (by session id). The
+  matching: every top-level cwd with the first one's branch, custom title over
+  the latest ai title, first typed prompt), `transcriptPath` and `readTranscript` (by session id). The
   same file in asagents, which titles agents with it.
 - `herdr.go`: the herdr CLI behind a `runner` func (`herdrRun`, or `herdrAct`
   for `openInHerdr`, which may create a space; both of `herdrcli.go`, faked in
   tests):
-  `liveSessions`, `openInHerdr`, `awaitAgentFocus` / `detachAgentFocus`,
-  `runResume`.
+  `liveSessions`, `openInHerdr`, `resumeLine` / `execPlan` (the account
+  contract, below), `awaitAgentFocus` / `detachAgentFocus`, `runResume`.
 - `filter.go`: fuzzy rows.
 - `match.go`: `findTight`/`tighten`, the fuzzy matcher with one correction: it
   is greedy (first candidate for each rune, left to right), so a query that
@@ -270,9 +283,13 @@ Keybinding (user config): `prefix+y` / `ctrl+alt+h` → `plugin_action`
   almost every line is a message body; decoding them all is what made the bash
   version need `rg`. A key inside a message body is escaped (`\"cwd\":`), so
   the raw match only ever hits real keys.
-- **Disk cache**: `sessions.json` in `HERDR_PLUGIN_STATE_DIR` (standalone:
-  `~/.local/state/herdr/plugins/asumaran.asgotosession`), keyed by path and valid while mtime and
-  size match. Entries of deleted transcripts are dropped on the next save.
+- **Disk cache**: `sessions-v2.json` in `HERDR_PLUGIN_STATE_DIR` (standalone:
+  `~/.local/state/herdr/plugins/asumaran.asgotosession`), one file for every
+  account, keyed by transcript path and valid while mtime and size match.
+  With `CLAUDE_PROJECTS_DIR` it is `sessions-v2-<short hash of the dir>.json`,
+  so an override never replaces the cache of the accounts. The v1
+  `sessions.json` (no `dirs`) is left alone: an older binary still reads it.
+  Entries of deleted transcripts are dropped on the next save.
   It is read and written through the shared `jsonfile.go`.
   Whether the directory still exists is NOT cached: it is checked every run.
 - **A query makes the list a search result**: rows are ranked, best match
@@ -281,14 +298,19 @@ Keybinding (user config): `prefix+y` / `ctrl+alt+h` → `plugin_action`
   order, newest first, which is also the order without a query. A score says how
   good the match is and nothing about the length of the text (`match.go`).
   It matches the title column, the `~`
-  path and a hidden corpus (branch + id). Matched indexes from `sahilm/fuzzy`
+  path and a hidden corpus (branch, id, account and the session's other
+  `dirs` as `~` paths). Matched indexes from `sahilm/fuzzy`
   are BYTE offsets. With an empty query the cursor stays on the row it was on
   (`refilter`).
 - **Settings**: the scope is one file in the state dir (`scope`;
   `setting.go`, the same file in every tool of the family that remembers an
   option), next to the divider's `split-columns`.
 - **Modes**: `ctrl+a`, the family's "list more" key, walks the scopes
-  (`nextScope`): the directory the popup was opened from (`-here`),
+  (`nextScope`): the sessions that worked in the directory the popup was
+  opened from (`-here`; any of their `dirs` inside one of the `hereRoots`:
+  the directory and, at the root of a main checkout, its live worktrees, with
+  `+worktrees` on the border; inside a worktree only that worktree; git runs
+  once, when the scope is first used, never per key),
   everywhere, everywhere plus the sessions whose directory is gone (`-all`),
   and around again. `tab` is left for marking rows, as in asgotonotes. In a
   plugin pane that directory is `focused_pane_cwd` from
@@ -307,6 +329,17 @@ Keybinding (user config): `prefix+y` / `ctrl+alt+h` → `plugin_action`
   the clipboard command, which is how the tests and the pty check log it.
 - **Paths** that do not fit lose their head, not their tail (`pathCells`), so
   the worktree name is always visible.
+- **Accounts when resuming**: with one account, or `CLAUDE_PROJECTS_DIR`,
+  the command is `claude --resume <id>` as always. With more (`session.pin`),
+  a herdr pane runs `CLAUDE_CONFIG_DIR=<dir> claude --resume <id>` for an
+  account other than personal and `(unset CLAUDE_CONFIG_DIR; claude --resume
+  <id>)` for personal (`resumeLine`); never `CLAUDE_CONFIG_DIR=$HOME/.claude`,
+  which is a new, unconfigured account. Outside herdr (`execPlan`) the default
+  launcher execs `$SHELL -ic '<that line>'`, so the user's `claude()` function
+  applies; an opener, or no `$SHELL`, is exec'd directly with the variable set
+  or removed. Every word is quoted for the shell (`shellQuote`). herdr knows a
+  live session by id only: with the same id in two accounts the first listed
+  takes the pane (`markLive`, `openInHerdr`).
 - **Resuming** happens after the TUI quits (quitting closes the popup and
   anything printed after that is lost). Order in `openInHerdr`: pane where the
   session is live (`agent_session.value`) → idle shell in the directory's
@@ -317,7 +350,14 @@ Keybinding (user config): `prefix+y` / `ctrl+alt+h` → `plugin_action`
   (`footLine`).
 - **Errors**: transcripts that cannot be listed are reported in the list in
   the error color (`loadErr` through the shared `emptyList`), as in every
-  tool of the family; the popup still opens.
+  tool of the family; the popup still opens. An account without `projects/`
+  is no error; one that cannot be read is, and the other accounts still list
+  (the error then shows at the foot). "no transcripts" means no account has
+  a `projects/` dir.
+- **Empty "this dir"**: the list says `No sessions here` (short enough for
+  the default split, since `emptyList` cuts one line to the width) and, on a
+  second line, the key that widens the scope, only without a load error or a
+  query.
 - **Agent focus is detached**: herdr needs a moment to recognize claude in the
   pane, and polling for it in-process would leave an empty popup on screen.
   `detachAgentFocus` re-runs the binary with `-await-focus <pane>` in its own
@@ -341,14 +381,17 @@ Keybinding (user config): `prefix+y` / `ctrl+alt+h` → `plugin_action`
 ## Testing
 
 Unit tests cover the pure logic with fixtures: transcript scanning, the disk
-cache, the list modes, filtering, the four ways of resuming (through a fake
-`runner`), preview rendering and key handling.
+cache, the accounts, the list modes (`hereRoots` against a real git repo in
+a temp dir), filtering, the four ways of resuming (through a fake `runner`),
+the account contract of the resume command, preview rendering and key
+handling.
 
 For end-to-end verification without a TTY, `scripts/pty-check.py
 ./asgotosession` (python3 + `pyte`) spawns the binary on a pty, answers the
 terminal queries, replays keystrokes and asserts on pyte-rendered frames. It
 runs in a throwaway sandbox (fake `HOME`, synthetic transcripts via
-`CLAUDE_PROJECTS_DIR`, logging stubs as `ASGOTOSESSION_OPENER`,
+`CLAUDE_PROJECTS_DIR`, or two accounts under the fake `HOME` for the account
+runs, which assert the account prefix of the resume command; logging stubs as `ASGOTOSESSION_OPENER`,
 `HERDR_BIN_PATH` and `ASGOTOSESSION_CLIPBOARD`), so it never reads the real transcripts, never talks to a
 herdr server and never starts claude. Fixture transcripts must be compact
 JSON, like the real ones.

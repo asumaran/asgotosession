@@ -139,14 +139,74 @@ func claudeCommand() []string {
 	return []string{"claude"}
 }
 
-func resumeCommand(id string) string {
-	return strings.Join(append(claudeCommand(), "--resume", id), " ")
+// resumeWords is the command that resumes a session, as words.
+func resumeWords(s *session) []string {
+	return append(claudeCommand(), "--resume", s.id)
+}
+
+// resumeLine is the resume command as a line for a shell, the text typed
+// into a herdr pane. Every word is quoted for the shell (the id comes from a
+// file name, the opener from the environment). With more than one account
+// the line names the session's own: CLAUDE_CONFIG_DIR set to its dir, or
+// unset in a subshell for the personal one. Never CLAUDE_CONFIG_DIR=~/.claude:
+// with the variable set Claude Code keeps its state in
+// $CLAUDE_CONFIG_DIR/.claude.json, which is a new, unconfigured account.
+// Both forms work with a claude() shell function and without one.
+func resumeLine(s *session) string {
+	words := make([]string, 0, 4)
+	for _, w := range resumeWords(s) {
+		words = append(words, shellQuote(w))
+	}
+	line := strings.Join(words, " ")
+	switch {
+	case !s.pin:
+		return line
+	case s.configDir != "":
+		return "CLAUDE_CONFIG_DIR=" + shellQuote(s.configDir) + " " + line
+	}
+	return "(unset CLAUDE_CONFIG_DIR; " + line + ")"
+}
+
+// execPlan is what the process becomes to resume outside herdr: argv, with
+// the program to look up first, and the environment. With one account it is
+// the command alone, as always. With more, the default launcher goes through
+// the user's interactive shell ($SHELL -ic), so a claude() function there
+// applies (an account may need what it adds); an opener, or no $SHELL, runs
+// directly with CLAUDE_CONFIG_DIR set or removed.
+func execPlan(s *session, environ []string, shell string) (argv, env []string) {
+	argv = resumeWords(s)
+	if !s.pin {
+		return argv, environ
+	}
+	if len(openerArgv("asgotosession")) == 0 && shell != "" {
+		return []string{shell, "-ic", resumeLine(s)}, environ
+	}
+	env = make([]string, 0, len(environ)+1)
+	for _, kv := range environ {
+		if !strings.HasPrefix(kv, "CLAUDE_CONFIG_DIR=") {
+			env = append(env, kv)
+		}
+	}
+	if s.configDir != "" {
+		env = append(env, "CLAUDE_CONFIG_DIR="+s.configDir)
+	}
+	return argv, env
+}
+
+// shellQuote quotes a word for a POSIX shell when it needs it.
+func shellQuote(w string) string {
+	if w != "" && strings.Trim(w, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_@%+=:,./-") == "" {
+		return w
+	}
+	return "'" + strings.ReplaceAll(w, "'", `'\''`) + "'"
 }
 
 // openInHerdr puts the session on screen and returns the pane that still has
 // to take the focus once herdr recognizes the agent in it ("" when the
-// session was already live and is focused already).
-func openInHerdr(run runner, id, cwd string) (string, error) {
+// session was already live and is focused already). line is what the pane
+// runs (resumeLine). herdr knows a live session by id only: with the same id
+// in two accounts, the first pane that has it is the one focused.
+func openInHerdr(run runner, id, cwd, line string) (string, error) {
 	panes, err := listPanes(run)
 	if err != nil {
 		return "", fmt.Errorf("herdr pane list: %w", err)
@@ -208,7 +268,7 @@ func openInHerdr(run runner, id, cwd string) (string, error) {
 		}
 	}
 
-	if _, err := run("pane", "run", pane, resumeCommand(id)); err != nil {
+	if _, err := run("pane", "run", pane, line); err != nil {
 		return "", fmt.Errorf("herdr pane run: %w", err)
 	}
 	return pane, nil
@@ -244,7 +304,7 @@ func runResume(s *session) error {
 		return fmt.Errorf("%s no longer exists, cannot resume %s there", s.cwd, s.id)
 	}
 	if !inHerdr() {
-		argv := append(claudeCommand(), "--resume", s.id)
+		argv, env := execPlan(s, os.Environ(), os.Getenv("SHELL"))
 		bin, err := exec.LookPath(argv[0])
 		if err != nil {
 			return err
@@ -252,9 +312,9 @@ func runResume(s *session) error {
 		if err := os.Chdir(s.cwd); err != nil {
 			return err
 		}
-		return syscall.Exec(bin, argv, os.Environ())
+		return syscall.Exec(bin, argv, env)
 	}
-	pane, err := openInHerdr(herdrAct, s.id, s.cwd) // it may create a space: the long timeout
+	pane, err := openInHerdr(herdrAct, s.id, s.cwd, resumeLine(s)) // it may create a space: the long timeout
 	if err != nil {
 		return err
 	}

@@ -3,8 +3,9 @@
 // it is already live, an idle shell of that space, a new tab in it, or a new
 // space. Outside herdr it resumes in place, as a plain command.
 //
-// The data comes from the transcripts under ~/.claude/projects. asgotosession
-// only reads them.
+// The data comes from the transcripts of every Claude Code account on the
+// machine (~/.claude/projects and each ~/.claude-<name>/projects).
+// asgotosession only reads them.
 package main
 
 import (
@@ -25,7 +26,7 @@ func main() {
 	showVersion := flag.Bool("version", false, "print the embedded version")
 	dump := flag.Bool("dump", false, "print the sessions (no TUI)")
 	all := flag.Bool("all", false, "also list sessions whose directory no longer exists")
-	here := flag.Bool("here", false, "only sessions started in the current directory (or below it)")
+	here := flag.Bool("here", false, "only sessions that worked in the current directory or below it (at a main checkout's root, in its worktrees too)")
 	query := flag.String("query", "", "initial filter; with -dump, print the matches and their scores")
 	awaitFocus := flag.String("await-focus", "", "internal: focus this pane once herdr sees the agent in it")
 	flag.Usage = func() {
@@ -47,7 +48,8 @@ func main() {
 	}
 
 	start := time.Now()
-	sessions, err := loadSessions(projectsDir(), cacheFile())
+	accts := accounts()
+	sessions, err := loadSessions(accts, cacheFile(accts))
 	loadErr := ""
 	if err != nil {
 		loadErr = err.Error()
@@ -60,9 +62,11 @@ func main() {
 	if *dump {
 		if err != nil {
 			fmt.Fprintln(os.Stderr, "asgotosession:", err)
-			os.Exit(1)
+			if len(sessions) == 0 {
+				os.Exit(1)
+			}
 		}
-		runDump(os.Stdout, sessions, opts, time.Since(start))
+		runDump(os.Stdout, sessions, accts, opts, time.Since(start))
 		return
 	}
 
@@ -82,16 +86,21 @@ func main() {
 
 // runDump prints what the popup would list, without a TTY. With -query it
 // prints the matches and their scores instead.
-func runDump(w io.Writer, sessions []*session, opts options, took time.Duration) {
+func runDump(w io.Writer, sessions []*session, accts []account, opts options, took time.Duration) {
 	home, now := homeDir(), time.Now()
 	opts = opts.resolved()
-	here := ""
+	var here []string
+	scope := opts.scopeName()
 	if opts.here {
-		here = opts.dir
+		sc := hereRoots(opts.dir)
+		here = sc.roots
+		if sc.worktrees > 0 {
+			scope += " +worktrees"
+		}
 	}
 	visible := visibleSessions(sessions, opts.all, here)
-	fmt.Fprintf(w, "transcripts: %s, %d resumable, %d shown (scope: %s), loaded in %s\n",
-		tildePath(projectsDir(), home), len(sessions), len(visible), opts.scopeName(), took.Round(time.Millisecond))
+	fmt.Fprintf(w, "transcripts: %s (%s), %d resumable, %d shown (scope: %s), loaded in %s\n",
+		countOf(len(accts), "account"), accountNames(accts), len(sessions), len(visible), scope, took.Round(time.Millisecond))
 
 	if opts.query != "" {
 		fmt.Fprintf(w, "query %q:\n", opts.query)
@@ -101,6 +110,10 @@ func runDump(w io.Writer, sessions []*session, opts options, took time.Duration)
 		return
 	}
 
+	accW := 1
+	for _, s := range visible {
+		accW = max(accW, len(s.account))
+	}
 	for _, s := range visible {
 		state := " "
 		switch {
@@ -109,7 +122,19 @@ func runDump(w io.Writer, sessions []*session, opts options, took time.Duration)
 		case s.missing:
 			state = "x"
 		}
-		fmt.Fprintf(w, "%s %4s  %s  %-50s %s\n", state, compactAge(s.last, now), s.id,
-			truncate(s.label(), 50), tildePath(s.cwd, home))
+		acct := s.account
+		if acct == "" {
+			acct = "-"
+		}
+		fmt.Fprintf(w, "%s %4s  %s  %-*s  %-50s %s\n", state, compactAge(s.last, now), s.id,
+			accW, acct, truncate(s.label(), 50), tildePath(s.cwd, home))
 	}
+}
+
+// countOf is n things, in words.
+func countOf(n int, thing string) string {
+	if n == 1 {
+		return "1 " + thing
+	}
+	return fmt.Sprintf("%d %ss", n, thing)
 }

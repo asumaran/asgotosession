@@ -43,9 +43,9 @@ func fixture(t *testing.T) (sessions []*session, dir string) {
 	dir = t.TempDir()
 	now := time.Now()
 	return []*session{
-		{id: "s1", cwd: dir, title: "Canonical host fix", last: now, pane: "w1:p1"},
-		{id: "s2", cwd: filepath.Join(dir, "sub"), prompt: "help pages markup", last: now.Add(-time.Hour)},
-		{id: "s3", cwd: filepath.Join(dir, "removed"), title: "Old branch", last: now.Add(-48 * time.Hour), missing: true},
+		{id: "s1", file: "/p/-w/s1.jsonl", cwd: dir, title: "Canonical host fix", last: now, pane: "w1:p1"},
+		{id: "s2", file: "/p/-w/s2.jsonl", cwd: filepath.Join(dir, "sub"), prompt: "help pages markup", last: now.Add(-time.Hour)},
+		{id: "s3", file: "/p/-w/s3.jsonl", cwd: filepath.Join(dir, "removed"), title: "Old branch", last: now.Add(-48 * time.Hour), missing: true},
 	}, dir
 }
 
@@ -127,12 +127,27 @@ func TestEmptyListSaysWhy(t *testing.T) {
 	if len(m.rows) != 0 || !m.here {
 		t.Fatalf("no session lives in /nowhere: rows = %d, here = %v", len(m.rows), m.here)
 	}
-	if list := first(m); !strings.HasPrefix(list, " No sessions in /nowhere (^a: everywhere)") {
+	if list := first(m); !strings.HasPrefix(list, " No sessions here") {
 		t.Errorf("nothing in this directory: %q", list)
 	}
+	// The default split: the reason and the key that widens it, each whole.
+	next, _ := m.Update(tea.WindowSizeMsg{Width: 120, Height: 24})
+	lines := next.(model).listLines()
+	if a, b := ansi.Strip(lines[0]), ansi.Strip(lines[1]); strings.TrimRight(a, " ") != " No sessions here" || strings.TrimRight(b, " ") != " ^a: everywhere" {
+		t.Errorf("empty here at 120 columns: %q / %q", a, b)
+	}
 	// a query over an empty scope is still a query
-	if list := first(press(m, typed("x")...)); !strings.HasPrefix(list, " No matches") {
+	q := press(m, typed("x")...)
+	if list := first(q); !strings.HasPrefix(list, " No matches") {
 		t.Errorf("a query in an empty scope: %q", list)
+	}
+	if next, _ := q.Update(tea.WindowSizeMsg{Width: 120, Height: 24}); strings.TrimSpace(ansi.Strip(next.(model).listLines()[1])) != "" {
+		t.Error("with a query, the scope key is not offered")
+	}
+	// A load error is the reason, with no key under it.
+	e := newModel(nil, "cannot read", options{dir: "/nowhere", here: true})
+	if next, _ := e.Update(tea.WindowSizeMsg{Width: 120, Height: 24}); strings.TrimSpace(ansi.Strip(next.(model).listLines()[1])) != "" {
+		t.Error("with a load error, the scope key is not offered")
 	}
 }
 
@@ -220,6 +235,59 @@ func TestSessionLine(t *testing.T) {
 	}
 	if w := ansi.StringWidth(ansi.Strip(m.sessionLine(m.rows[0], true, 60))); w != 60 {
 		t.Errorf("selected row width = %d, want the full column", w)
+	}
+}
+
+// TestSessionLineAccount: an account other than personal is named in the
+// row, dimmed, and the row keeps its width; a narrow list drops it with the
+// directory (the preview names both). The preview header names it too.
+func TestSessionLineAccount(t *testing.T) {
+	sessions, _ := fixture(t)
+	sessions[0].account, sessions[1].account = "syft", "personal"
+	m := newModel(sessions, "", options{})
+	for _, selected := range []bool{false, true} {
+		line := m.sessionLine(m.rows[0], selected, 80)
+		if plain := ansi.Strip(line); !strings.Contains(plain, " syft ") || ansi.StringWidth(plain) > 80 {
+			t.Errorf("selected=%v: row %q", selected, plain)
+		}
+		if selected && ansi.StringWidth(ansi.Strip(line)) != 80 {
+			t.Errorf("selected row width = %d", ansi.StringWidth(ansi.Strip(line)))
+		}
+	}
+	if !strings.Contains(m.sessionLine(m.rows[0], false, 80), stDim.Render("syft")) {
+		t.Error("the account is dimmed")
+	}
+	if plain := ansi.Strip(m.sessionLine(m.rows[1], false, 80)); strings.Contains(plain, "personal") {
+		t.Errorf("personal is not named: %q", plain)
+	}
+	if plain := ansi.Strip(m.sessionLine(m.rows[0], false, 30)); strings.Contains(plain, "syft") {
+		t.Errorf("a narrow list drops the account: %q", plain)
+	}
+	if h := ansi.Strip(previewHeader(sessions[0], 80, m.home)); !strings.Contains(h, "syft · ") {
+		t.Errorf("header = %q", h)
+	}
+	if h := ansi.Strip(previewHeader(sessions[1], 80, m.home)); strings.Contains(h, "personal") {
+		t.Errorf("header names personal: %q", h)
+	}
+	// The account and the other directories are searchable.
+	sessions[1].dirs = []string{sessions[1].cwd, "/elsewhere/zqxjk"}
+	if rows := filterSessions(sessions, "syft", m.home); len(rows) != 1 || rows[0].s != sessions[0] {
+		t.Errorf("filter by account: %d rows", len(rows))
+	}
+	if rows := filterSessions(sessions, "zqxjk", m.home); len(rows) != 1 || rows[0].s != sessions[1] {
+		t.Errorf("filter by a later directory: %d rows", len(rows))
+	}
+}
+
+// TestCursorKeepsTheTranscript: two accounts may hold the same id; the
+// cursor goes back to the transcript it was on.
+func TestCursorKeepsTheTranscript(t *testing.T) {
+	sessions, _ := fixture(t)
+	sessions[1].id = sessions[0].id
+	m := press(newModel(sessions, "", options{}), keyDown)
+	m = press(m, keyCtrlA)
+	if m.current() != sessions[1] {
+		t.Errorf("cursor on %s, want %s", m.current().file, sessions[1].file)
 	}
 }
 
@@ -645,21 +713,21 @@ func TestPreviewHeaderStaysPut(t *testing.T) {
 // directory.
 func TestRunDump(t *testing.T) {
 	sessions, dir := fixture(t)
-	t.Setenv("CLAUDE_PROJECTS_DIR", filepath.Join(dir, "projects"))
+	accts := []account{{projectsDir: filepath.Join(dir, "projects")}}
 	dump := func(opts options) []string {
 		var out bytes.Buffer
-		runDump(&out, sessions, opts, time.Millisecond)
+		runDump(&out, sessions, accts, opts, time.Millisecond)
 		return strings.Split(strings.TrimRight(out.String(), "\n"), "\n")
 	}
 
 	lines := dump(options{})
-	if want := "transcripts: " + filepath.Join(dir, "projects") + ", 3 resumable, 2 shown (scope: " + scopeAll + "), loaded in 1ms"; lines[0] != want {
+	if want := "transcripts: 1 account (" + filepath.Join(dir, "projects") + "), 3 resumable, 2 shown (scope: " + scopeAll + "), loaded in 1ms"; lines[0] != want {
 		t.Errorf("summary %q, want %q", lines[0], want)
 	}
 	if len(lines) != 3 {
 		t.Fatalf("got %d lines, want the summary and the 2 sessions whose directory exists:\n%s", len(lines), strings.Join(lines, "\n"))
 	}
-	for i, want := range []string{"●   0m  s1  Canonical host fix", "    1h  s2  help pages markup"} {
+	for i, want := range []string{"●   0m  s1  -  Canonical host fix", "    1h  s2  -  help pages markup"} {
 		if l := lines[i+1]; !strings.HasPrefix(l, want) || !strings.HasSuffix(l, " "+sessions[i].cwd) {
 			t.Errorf("row %q, want %q and then %s", l, want, sessions[i].cwd)
 		}
@@ -669,13 +737,25 @@ func TestRunDump(t *testing.T) {
 	if !strings.Contains(lines[0], "3 shown (scope: "+scopeMissing+")") {
 		t.Errorf("summary with the missing ones: %q", lines[0])
 	}
-	if len(lines) != 4 || !strings.HasPrefix(lines[3], "x   2d  s3  Old branch") {
+	if len(lines) != 4 || !strings.HasPrefix(lines[3], "x   2d  s3  -  Old branch") {
 		t.Errorf("want the session of the removed dir last, marked x:\n%s", strings.Join(lines, "\n"))
 	}
 
 	lines = dump(options{here: true, dir: filepath.Join(dir, "sub")})
 	if !strings.Contains(lines[0], "1 shown (scope: "+scopeHere+")") || len(lines) != 2 || !strings.Contains(lines[1], "  s2  ") {
 		t.Errorf("want only the session of this dir:\n%s", strings.Join(lines, "\n"))
+	}
+
+	// Several accounts: the summary counts them and every row names its own.
+	sessions[0].account, sessions[1].account = "personal", "syft"
+	lines = func() []string {
+		var out bytes.Buffer
+		runDump(&out, sessions, []account{{name: "personal"}, {name: "syft"}}, options{}, time.Millisecond)
+		return strings.Split(strings.TrimRight(out.String(), "\n"), "\n")
+	}()
+	if !strings.HasPrefix(lines[0], "transcripts: 2 accounts (personal, syft), 3 resumable") ||
+		!strings.Contains(lines[1], "  s1  personal  Canonical") || !strings.Contains(lines[2], "  s2  syft      help") {
+		t.Errorf("accounts in the dump:\n%s", strings.Join(lines, "\n"))
 	}
 }
 
@@ -691,7 +771,7 @@ func TestRunDumpQuery(t *testing.T) {
 		{id: "word", cwd: "/w", title: "Plan the release", last: now.Add(-2 * time.Hour)},
 	}
 	var out bytes.Buffer
-	runDump(&out, sessions, options{query: "plan"}, time.Millisecond)
+	runDump(&out, sessions, nil, options{query: "plan"}, time.Millisecond)
 	got := out.String()
 	summary, matches, ok := strings.Cut(got, "query \"plan\":\n")
 	if !ok || strings.Count(summary, "\n") != 1 || !strings.Contains(summary, "4 shown (scope: "+scopeAll+")") {

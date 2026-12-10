@@ -4,7 +4,8 @@
 Spawns the binary on a pty, answers the terminal queries bubbletea sends
 (OSC 10/11, CSI 6n, DA1), replays keystrokes, and asserts on frames rendered
 with pyte. Everything runs in a throwaway sandbox: a fake HOME, synthetic
-transcripts (CLAUDE_PROJECTS_DIR), a logging stub instead of claude
+transcripts (CLAUDE_PROJECTS_DIR, or two accounts under the fake HOME for the
+account runs), a logging stub instead of claude
 (ASGOTOSESSION_OPENER), a logging stub instead of herdr (HERDR_BIN_PATH) and a
 logging stub instead of the clipboard (ASGOTOSESSION_CLIPBOARD). It never reads
 the real transcripts, never talks to a herdr server, never starts claude and
@@ -38,7 +39,7 @@ def write(path, text):
 def compact(obj):
     return json.dumps(obj, separators=(",", ":"))
 
-def transcript(project, sid, cwd, lines, age):
+def transcript(project, sid, cwd, lines, age, projects=projects):
     head = {"type": "user", "cwd": cwd, "gitBranch": "main", "isSidechain": False,
             "message": {"role": "user", "content": lines[0]}}
     body = [compact(head)]
@@ -64,7 +65,7 @@ transcript("-wt-removed", GONE, removed, ["old work"], 3 * 86400)
 
 calls_log = os.path.join(SANDBOX, "calls.log")
 claude = write(os.path.join(SANDBOX, "claude"),
-               '#!/bin/sh\nprintf "claude|%%s|%%s\\n" "$PWD" "$*" >> "%s"\n' % calls_log)
+               '#!/bin/sh\nprintf "claude|%%s|%%s|%%s\\n" "$PWD" "$*" "${CLAUDE_CONFIG_DIR-unset}" >> "%s"\n' % calls_log)
 herdr = write(os.path.join(SANDBOX, "herdr"), """#!/bin/sh
 printf 'herdr|%%s\\n' "$*" >> "%s"
 case "$1 $2" in
@@ -89,13 +90,17 @@ def check(cond, msg):
 
 class Session:
     """One run of the binary on a pty."""
-    def __init__(self, in_herdr, cwd=SANDBOX, args=(), plugin=None):
+    def __init__(self, in_herdr, cwd=SANDBOX, args=(), plugin=None, accounts=False, extra=None):
         env = dict(os.environ, TERM="xterm-256color", COLORTERM="truecolor", HOME=home,
                    CLAUDE_PROJECTS_DIR=projects, ASGOTOSESSION_OPENER=claude, HERDR_BIN_PATH=herdr,
                    ASGOTOSESSION_CLIPBOARD=clipboard,
                    XDG_CONFIG_HOME=os.path.join(home, ".config"))
-        for k in ("HERDR_ENV", "HERDR_PLUGIN_STATE_DIR", "XDG_STATE_HOME", "HERDR_PLUGIN_ENTRYPOINT_ID", "HERDR_PLUGIN_CONTEXT_JSON"):
+        for k in ("HERDR_ENV", "HERDR_PLUGIN_STATE_DIR", "XDG_STATE_HOME", "HERDR_PLUGIN_ENTRYPOINT_ID", "HERDR_PLUGIN_CONTEXT_JSON",
+                  "CLAUDE_CONFIG_DIR"):
             env.pop(k, None)
+        if accounts:   # discover the accounts under the fake HOME, as on a real machine
+            env.pop("CLAUDE_PROJECTS_DIR")
+        env.update(extra or {})
         if in_herdr:
             env["HERDR_ENV"] = "1"
         if plugin is not None:   # a plugin pane: herdr names the directories the popup was opened from
@@ -247,7 +252,7 @@ check(len(rows) == 1 and rows[0].startswith("▌") and "cache layer" in rows[0],
 check(counter(f) == "1/2", "the counter follows the filter: %r" % counter(f))
 s.send(ENTER, 0.3)
 check(s.finish() == 0, "clean exit after enter")
-check(s.calls() == ["claude|%s|--resume %s" % (tool, PLAIN)], "claude resumed in the session directory: %r" % s.calls())
+check(s.calls() == ["claude|%s|--resume %s|unset" % (tool, PLAIN)], "claude resumed in the session directory: %r" % s.calls())
 
 # ---------- run 2: inside herdr: live mark, focus the live pane ----------
 s = Session(in_herdr=True)
@@ -333,6 +338,54 @@ f = s.send(b"\x1b[<0;5;5M\x1b[<0;5;5m", 0.6)   # SGR press+release on the second
 check(left(f)[1].startswith("▌") and s.proc.poll() is None and s.calls() == [], "a click selects the row and resumes nothing: %r" % left(f)[:3])
 f = s.send(b"\x1b[<65;5;5M", 0.6)   # the wheel, down, over the list
 check(left(f)[2].startswith("▌"), "the wheel over the list moves the cursor: %r" % left(f)[:3])
+s.send(b"q", 0.2); s.finish()
+
+# ---------- account runs: no CLAUDE_PROJECTS_DIR, two accounts under the fake HOME ----------
+syft_projects = os.path.join(home, ".claude-syft", "projects")
+syft_repo = os.path.join(home, "work", "syft-repo")
+os.makedirs(syft_repo)
+SYFT = "44444444-syft"
+transcript("-work-syft", SYFT, syft_repo, ["tune the targeting query", "The query is faster now."], 10, projects=syft_projects)
+cfg_syft = os.path.join(home, ".claude-syft")
+
+with open(scope_file, "w") as fh: fh.write("everywhere\n")
+s = Session(in_herdr=True, accounts=True)
+f = s.start(); dump("accounts", f)
+rows = [l for l in left(f) if l.strip()]
+check(len(rows) == 3 and "syft" in rows[0] and "targeting" in rows[0], "the sessions of both accounts, the other one named: %r" % rows)
+check("syft · " in "\n".join(right(f)), "the preview header names the account")
+s.send(ENTER, 0.3)
+check(s.finish() == 0, "clean exit after enter")
+calls = s.calls(wait=1.0)
+check("herdr|pane run w7:p1 CLAUDE_CONFIG_DIR=%s %s --resume %s" % (cfg_syft, claude, SYFT) in calls,
+      "another account resumes with its config dir: %r" % [c for c in calls if "pane run" in c])
+
+s = Session(in_herdr=True, accounts=True)
+s.start()
+s.send(DOWN + DOWN + ENTER, 0.3)
+check(s.finish() == 0, "clean exit after enter")
+calls = s.calls(wait=1.0)
+check("herdr|pane run w7:p1 (unset CLAUDE_CONFIG_DIR; %s --resume %s)" % (claude, PLAIN) in calls,
+      "the personal account resumes with the variable unset: %r" % [c for c in calls if "pane run" in c])
+
+# Outside herdr with an opener: exec'd directly, the variable set or removed.
+s = Session(in_herdr=False, accounts=True, extra={"CLAUDE_CONFIG_DIR": "/bogus"})
+s.start()
+s.send(ENTER, 0.3)
+check(s.finish() == 0, "clean exit after enter")
+check(s.calls() == ["claude|%s|--resume %s|%s" % (syft_repo, SYFT, cfg_syft)], "outside herdr, another account: %r" % s.calls())
+s = Session(in_herdr=False, accounts=True, extra={"CLAUDE_CONFIG_DIR": "/bogus"})
+s.start()
+s.send(DOWN + DOWN + ENTER, 0.3)
+check(s.finish() == 0, "clean exit after enter")
+check(s.calls() == ["claude|%s|--resume %s|unset" % (tool, PLAIN)], "outside herdr, personal: the variable is removed: %r" % s.calls())
+
+# -here in a directory nobody worked in: the reason and the key that widens it.
+empty_dir = os.path.join(home, "nobody-here")
+os.makedirs(empty_dir)
+s = Session(in_herdr=False, accounts=True, cwd=empty_dir, args=("-here",))
+f = s.start(); dump("empty here", f)
+check(left(f)[0].strip() == "No sessions here" and left(f)[1].strip() == "^a: everywhere", "an empty -here says why and how to widen it: %r" % left(f)[:2])
 s.send(b"q", 0.2); s.finish()
 
 shutil.rmtree(SANDBOX, ignore_errors=True)

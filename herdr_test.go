@@ -53,7 +53,7 @@ const (
 
 func TestOpenLiveSessionJustFocuses(t *testing.T) {
 	f := &fakeHerdr{replies: map[string]string{"pane list": panesJSON}}
-	pane, err := openInHerdr(f.run, "live-id", "/repo")
+	pane, err := openInHerdr(f.run, "live-id", "/repo", "claude --resume live-id")
 	if err != nil || pane != "" {
 		t.Fatalf("pane = %q, err = %v", pane, err)
 	}
@@ -66,7 +66,7 @@ func TestOpenReusesIdleShell(t *testing.T) {
 	f := &fakeHerdr{replies: map[string]string{
 		"pane list": panesJSON, "workspace list": spacesJSON, "pane process-info": idleJSON,
 	}}
-	pane, err := openInHerdr(f.run, "sid", "/repo")
+	pane, err := openInHerdr(f.run, "sid", "/repo", "claude --resume sid")
 	if err != nil || pane != "w1:p2" {
 		t.Fatalf("pane = %q, err = %v", pane, err)
 	}
@@ -80,7 +80,7 @@ func TestOpenCreatesTabWhenShellBusy(t *testing.T) {
 		"pane list": panesJSON, "workspace list": spacesJSON, "pane process-info": busyJSON,
 		"tab create": newTabOut,
 	}}
-	pane, err := openInHerdr(f.run, "sid", "/repo")
+	pane, err := openInHerdr(f.run, "sid", "/repo", "claude --resume sid")
 	if err != nil || pane != "w1:p9" {
 		t.Fatalf("pane = %q, err = %v", pane, err)
 	}
@@ -94,7 +94,7 @@ func TestOpenFindsSpaceByPaneCwd(t *testing.T) {
 	f := &fakeHerdr{replies: map[string]string{
 		"pane list": panesJSON, "workspace list": spacesJSON, "pane process-info": idleJSON,
 	}}
-	pane, err := openInHerdr(f.run, "sid", "/other")
+	pane, err := openInHerdr(f.run, "sid", "/other", "claude --resume sid")
 	if err != nil || pane != "w2:p1" {
 		t.Fatalf("pane = %q, err = %v", pane, err)
 	}
@@ -107,7 +107,7 @@ func TestOpenCreatesSpace(t *testing.T) {
 	f := &fakeHerdr{replies: map[string]string{
 		"pane list": panesJSON, "workspace list": spacesJSON, "workspace create": newTabOut,
 	}}
-	pane, err := openInHerdr(f.run, "sid", "/brand/new-dir")
+	pane, err := openInHerdr(f.run, "sid", "/brand/new-dir", "claude --resume sid")
 	if err != nil || pane != "w1:p9" {
 		t.Fatalf("pane = %q, err = %v", pane, err)
 	}
@@ -118,13 +118,13 @@ func TestOpenCreatesSpace(t *testing.T) {
 
 func TestOpenReportsErrors(t *testing.T) {
 	f := &fakeHerdr{replies: map[string]string{"pane list": "ERR"}}
-	if _, err := openInHerdr(f.run, "sid", "/repo"); err == nil {
+	if _, err := openInHerdr(f.run, "sid", "/repo", "claude --resume sid"); err == nil {
 		t.Error("want an error when pane list fails")
 	}
 	f = &fakeHerdr{replies: map[string]string{
 		"pane list": panesJSON, "workspace list": spacesJSON, "workspace create": `{"result":{}}`,
 	}}
-	if _, err := openInHerdr(f.run, "sid", "/nowhere"); err == nil {
+	if _, err := openInHerdr(f.run, "sid", "/nowhere", "claude --resume sid"); err == nil {
 		t.Error("want an error when herdr reports no pane")
 	}
 }
@@ -141,13 +141,74 @@ func TestLiveSessions(t *testing.T) {
 	}
 }
 
-func TestResumeCommand(t *testing.T) {
+func TestResumeLine(t *testing.T) {
 	t.Setenv("ASGOTOSESSION_OPENER", "")
-	if got := resumeCommand("abc"); got != "claude --resume abc" {
-		t.Errorf("got %q", got)
+	one := &session{id: "abc"}
+	if got := resumeLine(one); got != "claude --resume abc" {
+		t.Errorf("one account: %q", got)
 	}
 	t.Setenv("ASGOTOSESSION_OPENER", "myclaude  --flag")
-	if got := resumeCommand("abc"); got != "myclaude --flag --resume abc" {
-		t.Errorf("got %q", got)
+	if got := resumeLine(one); got != "myclaude --flag --resume abc" {
+		t.Errorf("opener: %q", got)
+	}
+	t.Setenv("ASGOTOSESSION_OPENER", "")
+	if got := resumeLine(&session{id: "it's"}); got != `claude --resume 'it'\''s'` {
+		t.Errorf("an id is quoted for the shell: %q", got)
+	}
+	// More than one account: the line names the session's own.
+	work := &session{id: "abc", pin: true, account: "syft", configDir: "/Users/me/my accounts/.claude-syft"}
+	if got := resumeLine(work); got != "CLAUDE_CONFIG_DIR='/Users/me/my accounts/.claude-syft' claude --resume abc" {
+		t.Errorf("another account: %q", got)
+	}
+	personal := &session{id: "abc", pin: true, account: "personal"}
+	if got := resumeLine(personal); got != "(unset CLAUDE_CONFIG_DIR; claude --resume abc)" {
+		t.Errorf("personal: %q", got)
+	}
+	t.Setenv("ASGOTOSESSION_OPENER", "/opt/my tools/claude")
+	if got := resumeLine(work); got != "CLAUDE_CONFIG_DIR='/Users/me/my accounts/.claude-syft' /opt/my tools/claude --resume abc" {
+		// strings.Fields splits the opener: a path with spaces is two words (opener.go).
+		t.Errorf("opener with an account: %q", got)
+	}
+}
+
+// TestExecPlan covers resuming outside herdr: one account runs the command as
+// always; more go through the interactive shell, or, with an opener or no
+// $SHELL, run directly with CLAUDE_CONFIG_DIR set or removed.
+func TestExecPlan(t *testing.T) {
+	environ := []string{"HOME=/Users/me", "CLAUDE_CONFIG_DIR=/Users/me/.claude-mas"}
+	work := &session{id: "abc", pin: true, account: "syft", configDir: "/Users/me/a b/.claude-syft"}
+	personal := &session{id: "abc", pin: true, account: "personal"}
+
+	t.Setenv("ASGOTOSESSION_OPENER", "")
+	argv, env := execPlan(&session{id: "abc"}, environ, "/bin/zsh")
+	if strings.Join(argv, "|") != "claude|--resume|abc" || strings.Join(env, "|") != strings.Join(environ, "|") {
+		t.Errorf("one account: %q %q", argv, env)
+	}
+	argv, env = execPlan(work, environ, "/bin/zsh")
+	if strings.Join(argv, "|") != "/bin/zsh|-ic|CLAUDE_CONFIG_DIR='/Users/me/a b/.claude-syft' claude --resume abc" || len(env) != 2 {
+		t.Errorf("the shell, another account: %q %q", argv, env)
+	}
+	argv, _ = execPlan(personal, environ, "/bin/zsh")
+	if strings.Join(argv, "|") != "/bin/zsh|-ic|(unset CLAUDE_CONFIG_DIR; claude --resume abc)" {
+		t.Errorf("the shell, personal: %q", argv)
+	}
+	argv, env = execPlan(work, environ, "")
+	if strings.Join(argv, "|") != "claude|--resume|abc" || strings.Join(env, "|") != "HOME=/Users/me|CLAUDE_CONFIG_DIR=/Users/me/a b/.claude-syft" {
+		t.Errorf("no shell, another account: %q %q", argv, env)
+	}
+	t.Setenv("ASGOTOSESSION_OPENER", "/stub/claude")
+	argv, env = execPlan(personal, environ, "/bin/zsh")
+	if strings.Join(argv, "|") != "/stub/claude|--resume|abc" || strings.Join(env, "|") != "HOME=/Users/me" {
+		t.Errorf("an opener, personal: the variable is removed, never set to ~/.claude: %q %q", argv, env)
+	}
+}
+
+func TestShellQuote(t *testing.T) {
+	for in, want := range map[string]string{
+		"plain-word_1.2": "plain-word_1.2", "": "''", "a b": "'a b'", "it's": `'it'\''s'`, "$HOME": "'$HOME'",
+	} {
+		if got := shellQuote(in); got != want {
+			t.Errorf("shellQuote(%q) = %q, want %q", in, got, want)
+		}
 	}
 }

@@ -1,12 +1,16 @@
 package main
 
 // The sessions the popup lists: one <project>/<id>.jsonl per session under
-// ~/.claude/projects. A transcript is scanned once (scanTranscript, in
-// sessiontitle.go) for the directory it must be resumed from, its branch, its
-// title and its first prompt; the result is cached on disk per (path, mtime,
-// size) so reopening the popup only reads the transcripts that changed.
+// the projects dir of every account (accounts.go). A transcript is scanned
+// once (scanTranscript, in sessiontitle.go) for the directory it must be
+// resumed from, every directory it worked in, its branch, its title and its
+// first prompt; the result is cached on disk per (path, mtime, size) so
+// reopening the popup only reads the transcripts that changed.
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -19,15 +23,19 @@ import (
 
 // session is one resumable transcript.
 type session struct {
-	id      string
-	file    string
-	cwd     string // first cwd recorded: the directory to resume from
-	branch  string
-	title   string // custom title, else the latest ai title
-	prompt  string // first prompt typed by the user, shown when untitled
-	last    time.Time
-	missing bool   // cwd no longer exists
-	pane    string // herdr pane where the session is live, if any
+	id        string
+	file      string   // the transcript: what tells two sessions apart (an id may repeat across accounts)
+	account   string   // account name (accounts.go); "" with CLAUDE_PROJECTS_DIR
+	configDir string   // CLAUDE_CONFIG_DIR of that account; "" means unset
+	pin       bool     // more than one account: resuming must set or clear CLAUDE_CONFIG_DIR
+	cwd       string   // first cwd recorded: the directory to resume from
+	dirs      []string // every cwd recorded, cwd first
+	branch    string
+	title     string // custom title, else the latest ai title
+	prompt    string // first prompt typed by the user, shown when untitled
+	last      time.Time
+	missing   bool   // cwd no longer exists
+	pane      string // herdr pane where the session is live, if any
 }
 
 // label is what the title column shows.
@@ -47,8 +55,16 @@ type cacheEntry struct {
 	scanned
 }
 
-func cacheFile() string {
-	return filepath.Join(stateDir(), "sessions.json")
+// cacheFile is the disk cache for these accounts. sessions.json was the
+// cache of one projects dir without the directories; it is left alone. A
+// CLAUDE_PROJECTS_DIR override gets a file of its own, so it never replaces
+// the cache of every account.
+func cacheFile(accts []account) string {
+	if len(accts) == 1 && accts[0].name == "" {
+		sum := sha256.Sum256([]byte(accts[0].projectsDir))
+		return filepath.Join(stateDir(), "sessions-v2-"+hex.EncodeToString(sum[:4])+".json")
+	}
+	return filepath.Join(stateDir(), "sessions-v2.json")
 }
 
 func loadCache(path string) map[string]cacheEntry {
@@ -61,17 +77,34 @@ func saveCache(path string, c map[string]cacheEntry) { writeJSONFile(path, c) }
 
 // ---- loading ----
 
-// loadSessions lists every transcript under dir, newest first. Transcripts
-// without a cwd (never got past the first frame) cannot be resumed and are
-// left out. cachePath "" disables the disk cache.
-func loadSessions(dir, cachePath string) ([]*session, error) {
-	if _, err := os.Stat(dir); err != nil {
-		if os.IsNotExist(err) {
-			return nil, fmt.Errorf("no transcripts at %s", tildePath(dir, homeDir()))
+// loadSessions lists the transcripts of every account, newest first, in one
+// pass with one cache read and one cache write. Transcripts without a cwd
+// (never got past the first frame) cannot be resumed and are left out. An
+// account without a projects dir has no sessions; one that cannot be read is
+// an error, returned along with the sessions of the others. cachePath ""
+// disables the disk cache.
+func loadSessions(accts []account, cachePath string) ([]*session, error) {
+	var files []string
+	owner := map[string]int{} // transcript -> index in accts
+	var errs []error
+	found := 0
+	for i, a := range accts {
+		if _, err := os.ReadDir(a.projectsDir); err != nil {
+			if !os.IsNotExist(err) {
+				errs = append(errs, err)
+			}
+			continue
 		}
-		return nil, err
+		found++
+		m, _ := filepath.Glob(filepath.Join(a.projectsDir, "*", "*.jsonl"))
+		for _, f := range m {
+			owner[f] = i
+		}
+		files = append(files, m...)
 	}
-	files, _ := filepath.Glob(filepath.Join(dir, "*", "*.jsonl"))
+	if found == 0 && len(errs) == 0 && len(accts) > 0 {
+		return nil, fmt.Errorf("no transcripts at %s", tildePath(accts[0].projectsDir, homeDir()))
+	}
 
 	var cache map[string]cacheEntry
 	if cachePath != "" {
@@ -120,40 +153,56 @@ func loadSessions(dir, cachePath string) ([]*session, error) {
 		saveCache(cachePath, fresh)
 	}
 
+	pin := len(accts) > 1
 	sessions := make([]*session, 0, len(fresh))
 	for file, e := range fresh {
 		if e.Cwd == "" {
 			continue
 		}
+		a := accts[owner[file]]
+		dirs := e.Dirs
+		if len(dirs) == 0 {
+			dirs = []string{e.Cwd}
+		}
 		sessions = append(sessions, &session{
-			id:      strings.TrimSuffix(filepath.Base(file), ".jsonl"),
-			file:    file,
-			cwd:     e.Cwd,
-			branch:  e.Branch,
-			title:   e.Title,
-			prompt:  e.Prompt,
-			last:    time.Unix(0, e.MTime),
-			missing: !dirExists(e.Cwd),
+			id:        strings.TrimSuffix(filepath.Base(file), ".jsonl"),
+			file:      file,
+			account:   a.name,
+			configDir: a.configDir,
+			pin:       pin,
+			cwd:       e.Cwd,
+			dirs:      dirs,
+			branch:    e.Branch,
+			title:     e.Title,
+			prompt:    e.Prompt,
+			last:      time.Unix(0, e.MTime),
+			missing:   !dirExists(e.Cwd),
 		})
 	}
 	sort.Slice(sessions, func(i, j int) bool {
-		if !sessions[i].last.Equal(sessions[j].last) {
-			return sessions[i].last.After(sessions[j].last)
+		a, b := sessions[i], sessions[j]
+		if !a.last.Equal(b.last) {
+			return a.last.After(b.last)
 		}
-		return sessions[i].id < sessions[j].id
+		if a.id != b.id {
+			return a.id < b.id
+		}
+		return a.file < b.file
 	})
-	return sessions, nil
+	return sessions, errors.Join(errs...)
 }
 
 // visibleSessions applies the two list modes: all also lists sessions whose
-// directory is gone, here keeps the ones started in that directory or below.
-func visibleSessions(sessions []*session, all bool, here string) []*session {
+// directory is gone, here (the roots of hereRoots, nil for everywhere) keeps
+// the ones that worked in one of them or below. Whether a session is missing
+// still goes by the directory it started in: that is where it resumes.
+func visibleSessions(sessions []*session, all bool, here []string) []*session {
 	out := make([]*session, 0, len(sessions))
 	for _, s := range sessions {
 		if s.missing && !all {
 			continue
 		}
-		if here != "" && !insideDir(here, s.cwd) {
+		if here != nil && !workedIn(s, here) {
 			continue
 		}
 		out = append(out, s)
@@ -161,10 +210,33 @@ func visibleSessions(sessions []*session, all bool, here string) []*session {
 	return out
 }
 
-// markLive records the herdr pane each live session runs in.
+// workedIn reports whether any directory the session recorded is one of the
+// roots or below one.
+func workedIn(s *session, roots []string) bool {
+	dirs := s.dirs
+	if len(dirs) == 0 {
+		dirs = []string{s.cwd}
+	}
+	for _, d := range dirs {
+		for _, r := range roots {
+			if insideDir(r, d) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// markLive records the herdr pane each live session runs in. herdr names a
+// live session by id only: when two accounts hold the same id, the first
+// one listed (the newest) takes the pane.
 func markLive(sessions []*session, live map[string]string) {
+	taken := map[string]bool{}
 	for _, s := range sessions {
-		s.pane = live[s.id]
+		s.pane = ""
+		if p := live[s.id]; p != "" && !taken[s.id] {
+			s.pane, taken[s.id] = p, true
+		}
 	}
 }
 

@@ -101,6 +101,8 @@ type model struct {
 	all      bool
 	here     bool
 	hereDir  string
+	hereSc   hereScope // what "this dir" covers (hereroots.go), worked out once
+	hereDone bool      // hereSc is worked out
 	home     string
 	now      time.Time
 
@@ -173,6 +175,12 @@ func newModel(sessions []*session, loadErr string, opts options) model {
 		renders:  map[string]string{},
 		width:    94,
 		height:   24,
+	}
+	if loadErr != "" && len(sessions) > 0 {
+		m.notice = loadErr // some account could not be read: say so while the rest lists
+	}
+	if here {
+		m.workOutHere()
 	}
 	m.ti.SetValue(opts.query)
 	m.ti.CursorEnd()
@@ -247,11 +255,19 @@ func (m *model) resizeList(grow bool) tea.Cmd {
 // ---- filtering ----
 
 func (m *model) visible() []*session {
-	here := ""
+	var here []string
 	if m.here {
-		here = m.hereDir
+		here = m.hereSc.roots
 	}
 	return visibleSessions(m.sessions, m.all, here)
+}
+
+// workOutHere finds what "this dir" covers, the first time the scope is
+// used: it runs git, and visible() runs on every key and every frame.
+func (m *model) workOutHere() {
+	if !m.hereDone {
+		m.hereSc, m.hereDone = hereRoots(m.hereDir), true
+	}
 }
 
 func (m *model) applyFilter() {
@@ -263,9 +279,11 @@ func (m *model) applyFilter() {
 	}
 }
 
-func (m *model) keepCursorOn(id string) {
+// keepCursorOn puts the cursor back on a session, known by its transcript:
+// an id may repeat across accounts.
+func (m *model) keepCursorOn(file string) {
 	for i, r := range m.rows {
-		if r.s.id == id {
+		if r.s.file == file {
 			m.cursor = i
 			return
 		}
@@ -277,13 +295,13 @@ func (m *model) keepCursorOn(id string) {
 // cursor stays on the row it was on. A row that is gone leaves the cursor on
 // the best match.
 func (m *model) refilter(keep bool) {
-	id := ""
+	file := ""
 	if s := m.current(); s != nil {
-		id = s.id
+		file = s.file
 	}
 	m.applyFilter()
 	if keep || !hasTerms(m.ti.Value()) {
-		m.keepCursorOn(id)
+		m.keepCursorOn(file)
 	}
 }
 
@@ -334,6 +352,9 @@ func (m *model) setOption(id string, v int) tea.Cmd {
 	}
 	name := m.options()[0].values[v]
 	m.here, m.all = name == scopeHere, name == scopeMissing
+	if m.here {
+		m.workOutHere()
+	}
 	saveSetting(stateDir(), "scope", map[string]string{scopeHere: "here", scopeAll: "everywhere", scopeMissing: "missing"}[name])
 	m.syncHelp()
 	m.refilter(true)
@@ -364,9 +385,9 @@ func (m *model) renderList() {
 	m.ensureVisible()
 }
 
-// sessionLine renders one row in fixed columns: live mark, title, directory,
-// age. A list too narrow for a readable title drops the directory, which the
-// preview shows anyway. The selected row is padded to the full width before
+// sessionLine renders one row in fixed columns: live mark, title, account
+// (when not personal), directory, age. A list too narrow for a readable title
+// drops the account and the directory, which the preview shows anyway. The selected row is padded to the full width before
 // styling so its background spans the whole column.
 func (m *model) sessionLine(r sessionRow, selected bool, width int) string {
 	pathW := (width - 2) * 2 / 5
@@ -374,8 +395,18 @@ func (m *model) sessionLine(r sessionRow, selected bool, width int) string {
 		pathW = 12
 	}
 	titleW := width - 2 - 1 - pathW - 1 - ageColW
+	acct := ""
+	if r.s.account != "" && r.s.account != personalAccount {
+		acct = r.s.account
+	}
 	if titleW < 24 {
 		pathW, titleW = 0, max(8, titleW+pathW+1)
+	}
+	if acct != "" {
+		titleW -= len(acct) + 1
+		if titleW < 24 { // no room for both: the preview names the account
+			titleW, acct = titleW+len(acct)+1, ""
+		}
 	}
 	dir := tildePath(r.s.cwd, m.home)
 	age := padLeft(compactAge(r.s.last, m.now), ageColW)
@@ -385,6 +416,9 @@ func (m *model) sessionLine(r sessionRow, selected bool, width int) string {
 	}
 	if selected {
 		line := stSel.Render("▌"+mark) + highlight(padRight(r.s.label(), titleW), r.titleIdx, stSel) + stSel.Render(" ")
+		if acct != "" {
+			line += stSel.Render(acct + " ")
+		}
 		if pathW > 0 {
 			line += selPad(pathCells(dir, len(dir), r.pathIdx, pathW, true), pathW) + stSel.Render(" ")
 		}
@@ -398,6 +432,9 @@ func (m *model) sessionLine(r sessionRow, selected bool, width int) string {
 		base = lipgloss.NewStyle() // a prompt standing in for a title: not bold
 	}
 	line := " " + stLive.Render(mark) + padRight(highlight(r.s.label(), r.titleIdx, base), titleW) + " "
+	if acct != "" {
+		line += stDim.Render(acct) + " "
+	}
 	if pathW > 0 {
 		line += padRight(pathCells(dir, len(dir), r.pathIdx, pathW, false), pathW) + " "
 	}
@@ -654,7 +691,11 @@ func (m model) status() string {
 	var scope []string
 	if m.here {
 		// A long directory loses its head, not its tail, like the list's paths.
-		scope = append(scope, "in "+pathTail(tildePath(m.hereDir, m.home), max(10, m.width/3)))
+		in := "in " + pathTail(tildePath(m.hereDir, m.home), max(10, m.width/3))
+		if m.hereSc.worktrees > 0 {
+			in += " +worktrees"
+		}
+		scope = append(scope, in)
 	}
 	if m.all {
 		scope = append(scope, "+missing dirs")
@@ -673,9 +714,15 @@ func (m model) leftColumn() string {
 	if len(m.rows) > 0 {
 		return m.listVP.View()
 	}
-	reason := "No sessions yet"
-	if m.here {
-		reason = "No sessions in " + tildePath(m.hereDir, m.home) + " (^a: everywhere)"
+	if !m.here {
+		return emptyList(m.loadErr, m.ti.Value(), "No sessions yet", m.listW())
 	}
-	return emptyList(m.loadErr, m.ti.Value(), reason, m.listW())
+	// The reason is short enough for the default list; the key that widens
+	// the scope goes on a line of its own, as the help names it.
+	out := emptyList(m.loadErr, m.ti.Value(), "No sessions here", m.listW())
+	if m.loadErr == "" && m.ti.Value() == "" {
+		_, _, next := m.nextScope()
+		out += "\n" + stDim.Render(truncate(" ^a: "+next, m.listW()))
+	}
+	return out
 }
