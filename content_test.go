@@ -494,3 +494,29 @@ func TestPreviewHugeLineAfterTheHit(t *testing.T) {
 		t.Error("a read error was taken for the end of the file")
 	}
 }
+
+// TestContentSearchInThisDirSearchesEverywhere: content search in "this dir"
+// is a search like the title one: it runs over every session whose directory
+// exists, and the result lists this directory's sessions first.
+func TestContentSearchInThisDirSearchesEverywhere(t *testing.T) {
+	t.Setenv("HERDR_PLUGIN_STATE_DIR", t.TempDir())
+	here, other, now := t.TempDir(), t.TempDir(), time.Now()
+	sessions := []*session{
+		{id: "out", file: "/p/b/1.jsonl", cwd: other, title: "newest", last: now},
+		{id: "in", file: "/p/a/2.jsonl", cwd: here, title: "older", last: now.Add(-time.Hour)},
+		{id: "gone", file: "/p/c/3.jsonl", cwd: "/gone", title: "gone", last: now, missing: true},
+	}
+	m := newModel(sessions, "", options{dir: here, here: true, query: "needle", content: true})
+	if got := m.searched(); len(got) != 2 || got[0].id != "out" || got[1].id != "in" {
+		t.Fatalf("searched = %d sessions, want the two whose directory exists", len(got))
+	}
+	m.ix = &convIndex{}
+	m, _ = step(m, searchDoneMsg{key: m.wantKey(), hits: []contentHit{{s: sessions[0]}, {s: sessions[1]}}})
+	if got := rowIDs(m); got != "in,out" {
+		t.Errorf("rows = %s, want this directory's session first", got)
+	}
+	// Without terms the list is the directory's.
+	if plain := newModel(sessions, "", options{dir: here, here: true, content: true}); rowIDs(plain) != "in" {
+		t.Errorf("no terms: rows = %s", rowIDs(plain))
+	}
+}

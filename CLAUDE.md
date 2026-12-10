@@ -354,6 +354,12 @@ Keybinding (user config): `prefix+y` / `ctrl+alt+h` → `plugin_action`
   directory); in a plain run it is the cwd. Without one the cycle leaves
   that step out. The scope is remembered (setting `scope`); `-here` and
   `-all` go before it. The toggle's help text names the scope it moves to next.
+  "This dir" narrows the list, never a search: with a query (titles or
+  content, `hasQuery`) it runs over every session whose directory exists
+  (`searchedSessions`, what `model.searched` and `-dump -query` use) and
+  `hereFirst` puts this directory's sessions on top, each part in its own
+  order; the border says `[in <dir> first]` and the counter's total is what
+  was searched. `-dump -grep -here` still searches only that scope.
 - **Content search** (`ctrl+f`, `-grep`; `convindex.go`): a mode of its
   own, not merged into the fuzzy filter, and not remembered between
   openings. Terms are exact, case-insensitive substrings; every one must

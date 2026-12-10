@@ -278,6 +278,30 @@ func visibleSessions(sessions []*session, all bool, here []string) []*session {
 	return out
 }
 
+// searchedSessions is what a query runs over. "This dir" narrows the list,
+// never a search: a query there looks everywhere (missing directories
+// excluded, as in that scope), and hereFirst puts this directory's sessions
+// on top. In the other scopes it is the list itself.
+func searchedSessions(sessions []*session, all bool, here []string, query bool) []*session {
+	if query && here != nil {
+		return visibleSessions(sessions, false, nil)
+	}
+	return visibleSessions(sessions, all, here)
+}
+
+// hereFirst moves the rows of the sessions that worked in one of the roots
+// to the top; each part keeps its order. Without roots the rows are left
+// alone.
+func hereFirst(rows []sessionRow, roots []string) []sessionRow {
+	if roots == nil {
+		return rows
+	}
+	sort.SliceStable(rows, func(i, j int) bool {
+		return workedIn(rows[i].s, roots) && !workedIn(rows[j].s, roots)
+	})
+	return rows
+}
+
 // workedIn reports whether any directory the session recorded is one of the
 // roots or below one.
 func workedIn(s *session, roots []string) bool {

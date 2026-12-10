@@ -136,8 +136,9 @@ func TestEmptyListSaysWhy(t *testing.T) {
 	if a, b := ansi.Strip(lines[0]), ansi.Strip(lines[1]); strings.TrimRight(a, " ") != " No sessions here" || strings.TrimRight(b, " ") != " ^a: everywhere" {
 		t.Errorf("empty here at 120 columns: %q / %q", a, b)
 	}
-	// a query over an empty scope is still a query
-	q := press(m, typed("x")...)
+	// a query over an empty scope is still a query (one nothing matches
+	// anywhere: a query in "this dir" searches every session)
+	q := press(m, typed("zzzzqq")...)
 	if list := first(q); !strings.HasPrefix(list, " No matches") {
 		t.Errorf("a query in an empty scope: %q", list)
 	}
@@ -889,5 +890,61 @@ func TestFootShowsTheDirectory(t *testing.T) {
 	next, _ = newModel(sessions, "", options{dir: dir}).Update(tea.WindowSizeMsg{Width: 40, Height: 20})
 	if f := foot(next.(model)); !strings.HasSuffix(f, "f1 options") || !strings.Contains(f, "…") || ansi.StringWidth(f) > 39 {
 		t.Errorf("a narrow foot cuts the directory's head, never the panel key: %q", f)
+	}
+}
+
+// TestQueryInThisDirSearchesEverywhere: "this dir" narrows the list, never a
+// search. A title query there finds the sessions of other directories too,
+// this directory's on top whatever their score, and never the ones whose
+// directory is gone; the border says so and the counter's total is what was
+// searched. Without the query the list is the directory's again.
+func TestQueryInThisDirSearchesEverywhere(t *testing.T) {
+	fixture(t)
+	here, other, now := t.TempDir(), t.TempDir(), time.Now()
+	sessions := []*session{
+		{id: "out-best", file: "/p/b/1.jsonl", cwd: other, title: "ticket-551", last: now},
+		{id: "in", file: "/p/a/2.jsonl", cwd: here, title: "long notes about the ticket-551 follow up", last: now.Add(-time.Hour)},
+		{id: "in-other", file: "/p/a/3.jsonl", cwd: here, title: "unrelated", last: now.Add(-2 * time.Hour)},
+		{id: "out", file: "/p/b/4.jsonl", cwd: other, title: "review of ticket-551", last: now.Add(-3 * time.Hour)},
+		{id: "gone", file: "/p/c/5.jsonl", cwd: "/gone", title: "ticket-551", last: now, missing: true},
+	}
+	ids := func(m model) string {
+		var out []string
+		for _, r := range m.rows {
+			out = append(out, r.s.id)
+		}
+		return strings.Join(out, ",")
+	}
+	size := func(m model) model {
+		next, _ := m.Update(tea.WindowSizeMsg{Width: 160, Height: 24})
+		return next.(model)
+	}
+	m := size(newModel(sessions, "", options{dir: here, here: true}))
+	if got, c := ids(m), ansi.Strip(m.counter()); got != "in,in-other" || c != "2/2" || strings.Contains(m.status(), "first") {
+		t.Fatalf("no query: rows = %s, counter = %q, status = %q", got, c, ansi.Strip(m.status()))
+	}
+	m = size(press(m, typed("ticket-551")...))
+	if got := ids(m); got != "in,out-best,out" {
+		t.Errorf("query in this dir: rows = %s, want this directory's first, then the rest by score", got)
+	}
+	if c := ansi.Strip(m.counter()); c != "3/4" {
+		t.Errorf("counter = %q, want the matches over every session searched", c)
+	}
+	if st := ansi.Strip(m.status()); !strings.Contains(st, " first]") {
+		t.Errorf("the border should say this directory goes first: %q", st)
+	}
+	if m.cursor != 0 || m.current().id != "in" {
+		t.Errorf("cursor on %v, want the first row", m.current())
+	}
+	for range "ticket-551" {
+		m = press(m, tea.KeyPressMsg{Code: tea.KeyBackspace})
+	}
+	if got := ids(m); got != "in,in-other" {
+		t.Errorf("query cleared: rows = %s, want the directory's list again", got)
+	}
+	// Everywhere: plain ranking, no directory on top.
+	all := press(newModel(sessions, "", options{dir: here}), typed("ticket-551")...)
+	if got := ids(all); got != "out-best,out,in" && got != "out-best,in,out" {
+		t.Errorf("everywhere: rows = %s", got)
 	}
 }

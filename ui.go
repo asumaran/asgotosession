@@ -290,6 +290,20 @@ func (m *model) visible() []*session {
 	return visibleSessions(m.sessions, m.all, here)
 }
 
+// hereRootsNow is what "this dir" covers while that is the scope, else nil.
+func (m *model) hereRootsNow() []string {
+	if m.here {
+		return m.hereSc.roots
+	}
+	return nil
+}
+
+// searched is what the query runs over: the list, or every session when a
+// query is typed in "this dir" (searchedSessions). The counter's total.
+func (m *model) searched() []*session {
+	return searchedSessions(m.sessions, m.all, m.hereRootsNow(), m.hasQuery())
+}
+
 // workOutHere finds what "this dir" covers, the first time the scope is
 // used: it runs git, and visible() runs on every key and every frame.
 func (m *model) workOutHere() {
@@ -308,7 +322,7 @@ func (m *model) applyFilter() {
 	case m.content:
 		m.rows = filterSessions(m.visible(), "", m.home) // no terms: the plain list
 	default:
-		m.rows = filterSessions(m.visible(), q, m.home)
+		m.rows = hereFirst(filterSessions(m.searched(), q, m.home), m.hereRootsNow())
 	}
 	m.cursor = 0
 	if len(m.rows) == 0 {
@@ -563,7 +577,7 @@ func (m *model) scheduleSearch() tea.Cmd {
 
 // searchCmd searches the index off the update loop.
 func (m *model) searchCmd() tea.Cmd {
-	ix, sessions, key := m.ix, m.visible(), m.wantKey()
+	ix, sessions, key := m.ix, m.searched(), m.wantKey()
 	return func() tea.Msg {
 		return searchDoneMsg{key: key, hits: searchIndex(ix, sessions, key.query)}
 	}
@@ -581,7 +595,7 @@ func (m *model) showHits(key searchKey, hits []contentHit) tea.Cmd {
 	for i := range hits {
 		rows[i] = sessionRow{s: hits[i].s, hit: &hits[i]}
 	}
-	m.hitRows, m.hitKey = rows, key
+	m.hitRows, m.hitKey = hereFirst(rows, m.hereRootsNow()), key
 	m.applyFilter()
 	m.keepCursorOn(file)
 	m.renderList()
@@ -964,7 +978,7 @@ func (m model) context() string {
 // counter is the matches/total count of the current mode, for the edge under
 // the list.
 func (m model) counter() string {
-	return stCount.Render(strconv.Itoa(len(m.rows)) + "/" + strconv.Itoa(len(m.visible())))
+	return stCount.Render(strconv.Itoa(len(m.rows)) + "/" + strconv.Itoa(len(m.searched())))
 }
 
 // status is what the list is narrowed or widened to (the scope, as in
@@ -976,6 +990,9 @@ func (m model) status() string {
 		in := "in " + pathTail(tildePath(m.hereDir, m.home), max(10, m.width/3))
 		if m.hereSc.worktrees > 0 {
 			in += " +worktrees"
+		}
+		if m.hasQuery() {
+			in += " first" // a query searches everywhere, this directory on top
 		}
 		scope = append(scope, in)
 	}

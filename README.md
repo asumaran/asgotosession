@@ -88,7 +88,7 @@ session.
 | `enter` | resume the session |
 | `ctrl+y` | copy the session id (what `claude --resume` takes) to the clipboard; the foot confirms it |
 | `ctrl+f` | search inside the conversations instead of the titles, and back (see below) |
-| `ctrl+a` | list more: from the sessions that worked in the directory the popup was opened from (the `-here` start, see below) to everywhere, then also the sessions whose directory no longer exists, and around again. The scope is remembered; `-here` and `-all` go before it |
+| `ctrl+a` | list more: from the sessions that worked in the directory the popup was opened from (the `-here` start, see below) to everywhere, then also the sessions whose directory no longer exists, and around again. The scope is remembered; `-here` and `-all` go before it. The first scope narrows the list, not a search: once you type, every session whose directory exists is searched and the ones of this directory come first |
 | `↑/↓`, `ctrl+p`/`ctrl+n` | move the cursor |
 | PgDn/PgUp | move the cursor a page |
 | `alt+↑`/`alt+↓`, Home/End | top or bottom of the list |

@@ -165,7 +165,10 @@ func runDump(w io.Writer, sessions []*session, accts []account, opts options, to
 
 	if opts.query != "" {
 		fmt.Fprintf(w, "query %q:\n", opts.query)
-		for _, r := range filterSessions(visible, opts.query, home) {
+		// As in the popup: a query in "this dir" searches everywhere, this
+		// directory's sessions first.
+		searched := searchedSessions(sessions, opts.all, here, hasTerms(opts.query))
+		for _, r := range hereFirst(filterSessions(searched, opts.query, home), here) {
 			fmt.Fprintf(w, "  %5d  %s  %-*s  %-40s %s\n", r.score, r.s.id, accW, acctOf(r.s),
 				truncate(r.s.label(), 40), tildePath(r.s.cwd, home))
 		}
