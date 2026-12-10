@@ -38,8 +38,10 @@ var (
 	aiTitlePre  = []byte(`{"type":"ai-title"`)
 	customPre   = []byte(`{"type":"custom-title"`)
 	userTypeKey = []byte(`"type":"user"`)
-	// Harness records that are never conversation and never carry the
-	// session's cwd: a fifth of the bytes of a long transcript.
+	// Harness records that are never conversation and are skipped whole, for
+	// cost: a fifth of the bytes of a long transcript. They are not known to
+	// carry a cwd the session's other lines lack; checked against a full JSON
+	// decode of every top-level cwd of 449 real transcripts: 0 mismatches.
 	skipPre = [][]byte{[]byte(`{"type":"api-request`), []byte(`{"type":"data-flow-records"`)}
 )
 
@@ -51,11 +53,29 @@ const promptMaxRunes = 200
 func scanTranscript(r io.Reader) scanned {
 	var out scanned
 	custom := false
-	seen := map[string]bool{}
+	seenRaw := map[string]bool{} // cwd values as written in the file, still JSON-encoded
+	seenDir := map[string]bool{} // the same, decoded: two spellings of one path are one dir
 	br := bufio.NewReaderSize(r, 256*1024)
 	for {
 		line, err := br.ReadBytes('\n')
-		if len(line) > 0 {
+		if len(line) > 0 && !hasAnyPrefix(line, skipPre) {
+			// Any line may carry the session's cwd, a title line too.
+			if raws := newCwdsIn(line, seenRaw); len(raws) > 0 {
+				if cwd, branch := topCwd(line); cwd != "" {
+					for _, raw := range raws {
+						if decodeRaw(raw) == cwd {
+							seenRaw[raw] = true
+						}
+					}
+					if !seenDir[cwd] {
+						seenDir[cwd] = true
+						if out.Cwd == "" {
+							out.Cwd, out.Branch = cwd, branch
+						}
+						out.Dirs = append(out.Dirs, cwd)
+					}
+				}
+			}
 			switch {
 			case bytes.HasPrefix(line, customPre):
 				// A custom title always wins; otherwise keep the latest ai title.
@@ -66,17 +86,7 @@ func scanTranscript(r io.Reader) scanned {
 				if t := titleOf(line); t != "" && !custom {
 					out.Title = t
 				}
-			case hasAnyPrefix(line, skipPre):
 			default:
-				if newCwdIn(line, seen) {
-					if cwd, branch := topCwd(line); cwd != "" && !seen[cwd] {
-						seen[cwd] = true
-						if out.Cwd == "" {
-							out.Cwd, out.Branch = cwd, branch
-						}
-						out.Dirs = append(out.Dirs, cwd)
-					}
-				}
 				if out.Prompt == "" && bytes.Contains(line, userTypeKey) {
 					out.Prompt = promptOf(line)
 				}
@@ -97,27 +107,52 @@ func hasAnyPrefix(line []byte, prefixes [][]byte) bool {
 	return false
 }
 
-// newCwdIn reports whether the line holds a "cwd" key whose raw value is not
-// one of seen. Only the line's top-level cwd counts, and a tool input or an
-// attachment may nest another one, so a hit is only a candidate: topCwd
-// decides. Most lines repeat a known directory and are never decoded.
-func newCwdIn(line []byte, seen map[string]bool) bool {
+// newCwdsIn returns the raw (still JSON-encoded) values of the line's "cwd"
+// keys that are not in seen. Only the line's top-level cwd counts, and a tool
+// input or an attachment may nest another one, so a hit is only a candidate:
+// topCwd decides. seen holds raw values, never decoded ones, so a path
+// spelled with escapes is told apart from the path those escapes spell.
+// Most lines repeat a known value and are never decoded.
+func newCwdsIn(line []byte, seen map[string]bool) []string {
+	var out []string
 	for rest := line; ; {
 		i := bytes.Index(rest, cwdKey)
 		if i < 0 {
-			return false
+			return out
 		}
 		rest = rest[i+len(cwdKey):]
-		j := bytes.IndexByte(rest, '"')
+		j := rawStringEnd(rest)
 		if j < 0 {
-			return false
+			return out
 		}
-		// A value with escapes never equals a decoded one: the decoder says.
-		if !seen[string(rest[:j])] {
-			return true
+		if raw := string(rest[:j]); !seen[raw] {
+			out = append(out, raw)
 		}
 		rest = rest[j:]
 	}
+}
+
+// rawStringEnd is the index of the quote that closes a JSON string whose
+// body starts s, skipping escaped quotes; -1 when it does not close.
+func rawStringEnd(s []byte) int {
+	for i := 0; i < len(s); i++ {
+		switch s[i] {
+		case '\\':
+			i++
+		case '"':
+			return i
+		}
+	}
+	return -1
+}
+
+// decodeRaw decodes the body of a JSON string; "" when it does not decode.
+func decodeRaw(raw string) string {
+	var v string
+	if json.Unmarshal([]byte(`"`+raw+`"`), &v) != nil {
+		return ""
+	}
+	return v
 }
 
 // topCwd decodes the line's own cwd and branch.

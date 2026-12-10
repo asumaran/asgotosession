@@ -115,3 +115,48 @@ func TestReadTranscript(t *testing.T) {
 		}
 	}
 }
+
+// TestScanTranscriptEscapedDirs: the cwd values already seen are kept as
+// written, so a path spelled with an escape is never mistaken for the path
+// the escape spells, and two spellings of one path are one dir.
+func TestScanTranscriptEscapedDirs(t *testing.T) {
+	// `/x\\/y` is the path /x\/y (a backslash in it); `/x\/y` is /x/y, which
+	// `/x/y` spells too.
+	in := `{"parentUuid":null,"cwd":"/x\\/y"}` + "\n" +
+		`{"parentUuid":"1","cwd":"/x\/y"}` + "\n"
+	got := scanTranscript(strings.NewReader(in))
+	want := []string{`/x\/y`, "/x/y"}
+	if strings.Join(got.Dirs, "|") != strings.Join(want, "|") {
+		t.Errorf("dirs = %q, want %q", got.Dirs, want)
+	}
+	in = `{"parentUuid":null,"cwd":"/x\/y"}` + "\n" +
+		`{"parentUuid":"1","cwd":"/x/y"}` + "\n"
+	if got := scanTranscript(strings.NewReader(in)); strings.Join(got.Dirs, "|") != "/x/y" {
+		t.Errorf("two spellings of one path: dirs = %q, want one", got.Dirs)
+	}
+
+	// An escaped path seen once is known by its raw spelling: the next line
+	// that repeats it is not a candidate, so it is not decoded again.
+	line := []byte(`{"parentUuid":"1","cwd":"/tmp/a \"q\" dir\\x"}`)
+	seen := map[string]bool{}
+	raws := newCwdsIn(line, seen)
+	if len(raws) != 1 || decodeRaw(raws[0]) != `/tmp/a "q" dir\x` {
+		t.Fatalf("candidates = %q", raws)
+	}
+	seen[raws[0]] = true
+	if again := newCwdsIn(line, seen); len(again) != 0 {
+		t.Errorf("a repeated escaped cwd is still a candidate: %q", again)
+	}
+}
+
+// TestScanTranscriptTitleLineCwd: a title line's own cwd counts like any
+// other line's.
+func TestScanTranscriptTitleLineCwd(t *testing.T) {
+	in := `{"type":"custom-title","customTitle":"Mine","cwd":"/t","sessionId":"x"}` + "\n" +
+		`{"type":"ai-title","aiTitle":"Gen","cwd":"/u","sessionId":"x"}` + "\n" +
+		`{"parentUuid":null,"cwd":"/t"}` + "\n"
+	got := scanTranscript(strings.NewReader(in))
+	if got.Title != "Mine" || got.Cwd != "/t" || strings.Join(got.Dirs, "|") != "/t|/u" {
+		t.Errorf("got %+v, want the title lines' cwds", got)
+	}
+}
