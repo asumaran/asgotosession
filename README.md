@@ -112,19 +112,24 @@ Inside herdr, `enter` picks the first of these that applies:
 Outside herdr the process changes to the session's directory and becomes
 `claude --resume <id>`.
 
-With more than one account, the session resumes with its own: the one whose
-directory holds its transcript. The command becomes
-`CLAUDE_CONFIG_DIR=<account dir> claude --resume <id>`, or
-`(unset CLAUDE_CONFIG_DIR; claude --resume <id>)` for the personal account
-(never `CLAUDE_CONFIG_DIR=~/.claude`, which Claude Code treats as a new,
-unconfigured account). Both work with a `claude` shell function and without
-one. Outside herdr that line runs through `$SHELL -ic`, so such a function
+A session resumes with its own account: the one whose directory holds its
+transcript. For an account with a config dir of its own (`~/.claude-<name>`)
+the command is always `CLAUDE_CONFIG_DIR=<account dir> claude --resume <id>`,
+even when it is the only account on the machine. For the personal account
+(`~/.claude`) it is `(unset CLAUDE_CONFIG_DIR; claude --resume <id>)` when
+there are other accounts, and the plain `claude --resume <id>` when it is the
+only one (never `CLAUDE_CONFIG_DIR=~/.claude`, which Claude Code treats as a
+new, unconfigured account). With `CLAUDE_PROJECTS_DIR` it is the plain
+command. Both forms work with a `claude` shell function and without one.
+Outside herdr that line runs through `$SHELL -ic`, so such a function
 applies; with `ASGOTOSESSION_OPENER`, or without `$SHELL`, the command runs
-directly with the variable set or removed. With one account, or with
-`CLAUDE_PROJECTS_DIR`, the command is the plain one. herdr knows a live session
-by id only: if two accounts hold the same id, the first one listed is the one
-marked live, and only that row goes to the live pane; `enter` on the other
-runs its own account's command.
+directly with the variable set or removed. The plain command runs directly.
+
+When you press `enter`, the panes are checked again: a session that went live
+while the popup was open is focused instead of started twice. herdr knows a
+live session by id only, so if two accounts hold the same id, the first one
+listed is the one marked live, and only that row goes to the live pane;
+`enter` on the other runs its own account's command.
 
 A session whose directory is gone cannot be resumed (Claude Code resumes from
 the directory the session started in); the popup stays up and says so.

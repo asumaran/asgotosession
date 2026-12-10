@@ -55,12 +55,41 @@ const (
 
 func TestOpenLiveSessionJustFocuses(t *testing.T) {
 	f := &fakeHerdr{replies: map[string]string{"pane list": panesJSON}}
-	pane, err := openInHerdr(f.run, "w1:p1", "/repo", "claude --resume live-id")
+	pane, err := openInHerdr(f.run, "w1:p1", "live-id", false, "/repo", "claude --resume live-id")
 	if err != nil || pane != "" {
 		t.Fatalf("pane = %q, err = %v", pane, err)
 	}
-	if !f.called("agent focus w1:p1") || f.called("pane run") || f.called("pane list") {
+	if !f.called("agent focus w1:p1") || f.called("pane run") {
 		t.Errorf("calls = %v", f.calls)
+	}
+}
+
+// TestOpenLiveness: the session is looked for in the panes when Enter is
+// pressed, not only when the popup opened.
+func TestOpenLiveness(t *testing.T) {
+	// No pane at load time (it went live later, or the first list failed):
+	// a unique id is found and focused, nothing new starts.
+	f := &fakeHerdr{replies: map[string]string{"pane list": panesJSON}}
+	if pane, err := openInHerdr(f.run, "", "live-id", true, "/repo", "claude --resume live-id"); err != nil || pane != "" ||
+		!f.called("agent focus w1:p1") || f.called("pane run") {
+		t.Errorf("unique id live now: pane %q, err %v, calls %v", pane, err, f.calls)
+	}
+	// A duplicate id without a pane of its own runs its own command.
+	f = &fakeHerdr{replies: map[string]string{"pane list": panesJSON, "workspace list": spacesJSON, "pane process-info": idleJSON}}
+	if pane, err := openInHerdr(f.run, "", "live-id", false, "/repo", "X"); err != nil || pane != "w1:p2" ||
+		f.called("agent focus") || !f.called("pane run w1:p2 X") {
+		t.Errorf("duplicate id: pane %q, err %v, calls %v", pane, err, f.calls)
+	}
+	// The pane the row was marked live in is gone: the row's command runs.
+	f = &fakeHerdr{replies: map[string]string{"pane list": panesJSON, "workspace list": spacesJSON, "pane process-info": idleJSON}}
+	if pane, err := openInHerdr(f.run, "w9:p9", "gone-id", false, "/repo", "X"); err != nil || pane != "w1:p2" ||
+		f.called("agent focus") || !f.called("pane run w1:p2 X") {
+		t.Errorf("stale pane: pane %q, err %v, calls %v", pane, err, f.calls)
+	}
+	// A pane that now runs another session is not the row's either.
+	f = &fakeHerdr{replies: map[string]string{"pane list": panesJSON, "workspace list": spacesJSON, "pane process-info": idleJSON}}
+	if _, err := openInHerdr(f.run, "w1:p1", "ended-id", true, "/repo", "X"); err != nil || f.called("agent focus") || !f.called("pane run w1:p2 X") {
+		t.Errorf("pane reused by another session: err %v, calls %v", err, f.calls)
 	}
 }
 
@@ -68,7 +97,7 @@ func TestOpenReusesIdleShell(t *testing.T) {
 	f := &fakeHerdr{replies: map[string]string{
 		"pane list": panesJSON, "workspace list": spacesJSON, "pane process-info": idleJSON,
 	}}
-	pane, err := openInHerdr(f.run, "", "/repo", "claude --resume sid")
+	pane, err := openInHerdr(f.run, "", "sid", true, "/repo", "claude --resume sid")
 	if err != nil || pane != "w1:p2" {
 		t.Fatalf("pane = %q, err = %v", pane, err)
 	}
@@ -82,7 +111,7 @@ func TestOpenCreatesTabWhenShellBusy(t *testing.T) {
 		"pane list": panesJSON, "workspace list": spacesJSON, "pane process-info": busyJSON,
 		"tab create": newTabOut,
 	}}
-	pane, err := openInHerdr(f.run, "", "/repo", "claude --resume sid")
+	pane, err := openInHerdr(f.run, "", "sid", true, "/repo", "claude --resume sid")
 	if err != nil || pane != "w1:p9" {
 		t.Fatalf("pane = %q, err = %v", pane, err)
 	}
@@ -96,7 +125,7 @@ func TestOpenFindsSpaceByPaneCwd(t *testing.T) {
 	f := &fakeHerdr{replies: map[string]string{
 		"pane list": panesJSON, "workspace list": spacesJSON, "pane process-info": idleJSON,
 	}}
-	pane, err := openInHerdr(f.run, "", "/other", "claude --resume sid")
+	pane, err := openInHerdr(f.run, "", "sid", true, "/other", "claude --resume sid")
 	if err != nil || pane != "w2:p1" {
 		t.Fatalf("pane = %q, err = %v", pane, err)
 	}
@@ -109,7 +138,7 @@ func TestOpenCreatesSpace(t *testing.T) {
 	f := &fakeHerdr{replies: map[string]string{
 		"pane list": panesJSON, "workspace list": spacesJSON, "workspace create": newTabOut,
 	}}
-	pane, err := openInHerdr(f.run, "", "/brand/new-dir", "claude --resume sid")
+	pane, err := openInHerdr(f.run, "", "sid", true, "/brand/new-dir", "claude --resume sid")
 	if err != nil || pane != "w1:p9" {
 		t.Fatalf("pane = %q, err = %v", pane, err)
 	}
@@ -120,13 +149,13 @@ func TestOpenCreatesSpace(t *testing.T) {
 
 func TestOpenReportsErrors(t *testing.T) {
 	f := &fakeHerdr{replies: map[string]string{"pane list": "ERR"}}
-	if _, err := openInHerdr(f.run, "", "/repo", "claude --resume sid"); err == nil {
+	if _, err := openInHerdr(f.run, "", "sid", true, "/repo", "claude --resume sid"); err == nil {
 		t.Error("want an error when pane list fails")
 	}
 	f = &fakeHerdr{replies: map[string]string{
 		"pane list": panesJSON, "workspace list": spacesJSON, "workspace create": `{"result":{}}`,
 	}}
-	if _, err := openInHerdr(f.run, "", "/nowhere", "claude --resume sid"); err == nil {
+	if _, err := openInHerdr(f.run, "", "sid", true, "/nowhere", "claude --resume sid"); err == nil {
 		t.Error("want an error when herdr reports no pane")
 	}
 }
@@ -166,6 +195,15 @@ func TestResumeLine(t *testing.T) {
 	if got := resumeLine(personal); got != "(unset CLAUDE_CONFIG_DIR; claude --resume abc)" {
 		t.Errorf("personal: %q", got)
 	}
+	// An account with a config dir names it even alone; personal alone is
+	// the plain command.
+	alone := &session{id: "abc", account: "work", configDir: "/Users/me/.claude-work"}
+	if got := resumeLine(alone); got != "CLAUDE_CONFIG_DIR=/Users/me/.claude-work claude --resume abc" {
+		t.Errorf("the only account, not personal: %q", got)
+	}
+	if got := resumeLine(&session{id: "abc", account: "personal"}); got != "claude --resume abc" {
+		t.Errorf("personal alone: %q", got)
+	}
 	t.Setenv("ASGOTOSESSION_OPENER", "/opt/my tools/claude")
 	if got := resumeLine(work); got != "CLAUDE_CONFIG_DIR='/Users/me/my accounts/.claude-syft' /opt/my tools/claude --resume abc" {
 		// strings.Fields splits the opener: a path with spaces is two words (opener.go).
@@ -198,7 +236,20 @@ func TestExecPlan(t *testing.T) {
 	if strings.Join(argv, "|") != "claude|--resume|abc" || strings.Join(env, "|") != "HOME=/Users/me|CLAUDE_CONFIG_DIR=/Users/me/a b/.claude-syft" {
 		t.Errorf("no shell, another account: %q %q", argv, env)
 	}
+	alone := &session{id: "abc", account: "work", configDir: "/Users/me/.claude-work"}
+	argv, env = execPlan(alone, environ, "/bin/zsh")
+	if strings.Join(argv, "|") != "/bin/zsh|-ic|CLAUDE_CONFIG_DIR=/Users/me/.claude-work claude --resume abc" || len(env) != 2 {
+		t.Errorf("the shell, the only account: %q %q", argv, env)
+	}
+	argv, env = execPlan(&session{id: "abc", account: "personal"}, environ, "/bin/zsh")
+	if strings.Join(argv, "|") != "claude|--resume|abc" || strings.Join(env, "|") != strings.Join(environ, "|") {
+		t.Errorf("personal alone runs directly, untouched: %q %q", argv, env)
+	}
 	t.Setenv("ASGOTOSESSION_OPENER", "/stub/claude")
+	argv, env = execPlan(alone, environ, "/bin/zsh")
+	if strings.Join(argv, "|") != "/stub/claude|--resume|abc" || strings.Join(env, "|") != "HOME=/Users/me|CLAUDE_CONFIG_DIR=/Users/me/.claude-work" {
+		t.Errorf("an opener, the only account: %q %q", argv, env)
+	}
 	argv, env = execPlan(personal, environ, "/bin/zsh")
 	if strings.Join(argv, "|") != "/stub/claude|--resume|abc" || strings.Join(env, "|") != "HOME=/Users/me" {
 		t.Errorf("an opener, personal: the variable is removed, never set to ~/.claude: %q %q", argv, env)

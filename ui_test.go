@@ -221,6 +221,7 @@ func TestEnterOnTheUnmarkedDuplicate(t *testing.T) {
 		{id: "live-id", file: "/b/-w/live-id.jsonl", account: "syft", configDir: "/h/.claude-syft", pin: true, cwd: dir, title: "Theirs", last: now.Add(-time.Hour)},
 	}
 	f := &fakeHerdr{replies: map[string]string{"pane list": panesJSON, "workspace list": spacesJSON, "workspace create": newTabOut}}
+	markDuplicates(sessions)
 	markLive(sessions, liveSessions(f.run))
 	if sessions[0].pane != "w1:p1" || sessions[1].pane != "" {
 		t.Fatalf("panes = %q, %q", sessions[0].pane, sessions[1].pane)

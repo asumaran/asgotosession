@@ -150,36 +150,57 @@ func resumeWords(s *session) []string {
 
 // resumeLine is the resume command as a line for a shell, the text typed
 // into a herdr pane. Every word is quoted for the shell (the id comes from a
-// file name, the opener from the environment). With more than one account
-// the line names the session's own: CLAUDE_CONFIG_DIR set to its dir, or
-// unset in a subshell for the personal one. Never CLAUDE_CONFIG_DIR=~/.claude:
-// with the variable set Claude Code keeps its state in
-// $CLAUDE_CONFIG_DIR/.claude.json, which is a new, unconfigured account.
-// Both forms work with a claude() shell function and without one.
+// file name, the opener from the environment). The line names the session's
+// account (envMode): CLAUDE_CONFIG_DIR set to its dir for an account with a
+// config dir of its own, even when it is the only one (without the variable
+// claude would open ~/.claude); unset in a subshell for the personal one
+// when other accounts exist; the plain command for personal alone or
+// CLAUDE_PROJECTS_DIR. Never CLAUDE_CONFIG_DIR=~/.claude: with the variable
+// set Claude Code keeps its state in $CLAUDE_CONFIG_DIR/.claude.json, which
+// is a new, unconfigured account. Both forms work with a claude() shell
+// function and without one.
 func resumeLine(s *session) string {
 	words := make([]string, 0, 4)
 	for _, w := range resumeWords(s) {
 		words = append(words, shellQuote(w))
 	}
 	line := strings.Join(words, " ")
-	switch {
-	case !s.pin:
-		return line
-	case s.configDir != "":
+	switch envMode(s) {
+	case envSet:
 		return "CLAUDE_CONFIG_DIR=" + shellQuote(s.configDir) + " " + line
+	case envUnset:
+		return "(unset CLAUDE_CONFIG_DIR; " + line + ")"
 	}
-	return "(unset CLAUDE_CONFIG_DIR; " + line + ")"
+	return line
+}
+
+// What resuming does with CLAUDE_CONFIG_DIR.
+const (
+	envKeep  = iota // the plain command: personal alone, or CLAUDE_PROJECTS_DIR
+	envSet          // set to the account's config dir
+	envUnset        // removed: personal, with other accounts on the machine
+)
+
+func envMode(s *session) int {
+	switch {
+	case s.configDir != "":
+		return envSet
+	case s.pin:
+		return envUnset
+	}
+	return envKeep
 }
 
 // execPlan is what the process becomes to resume outside herdr: argv, with
-// the program to look up first, and the environment. With one account it is
-// the command alone, as always. With more, the default launcher goes through
-// the user's interactive shell ($SHELL -ic), so a claude() function there
-// applies (an account may need what it adds); an opener, or no $SHELL, runs
-// directly with CLAUDE_CONFIG_DIR set or removed.
+// the program to look up first, and the environment. With the plain command
+// (envKeep) it is the command alone, as always. Otherwise the default
+// launcher goes through the user's interactive shell ($SHELL -ic), so a
+// claude() function there applies (an account may need what it adds); an
+// opener, or no $SHELL, runs directly with CLAUDE_CONFIG_DIR set or removed.
 func execPlan(s *session, environ []string, shell string) (argv, env []string) {
 	argv = resumeWords(s)
-	if !s.pin {
+	mode := envMode(s)
+	if mode == envKeep {
 		return argv, environ
 	}
 	if len(openerArgv("asgotosession")) == 0 && shell != "" {
@@ -191,7 +212,7 @@ func execPlan(s *session, environ []string, shell string) (argv, env []string) {
 			env = append(env, kv)
 		}
 	}
-	if s.configDir != "" {
+	if mode == envSet {
 		env = append(env, "CLAUDE_CONFIG_DIR="+s.configDir)
 	}
 	return argv, env
@@ -208,24 +229,31 @@ func shellQuote(w string) string {
 
 // resumeInHerdr resumes the session the user chose, in herdr.
 func resumeInHerdr(run runner, s *session) (string, error) {
-	return openInHerdr(run, s.pane, s.cwd, resumeLine(s))
+	return openInHerdr(run, s.pane, s.id, !s.dupID, s.cwd, resumeLine(s))
 }
 
 // openInHerdr puts a session on screen and returns the pane that still has
 // to take the focus once herdr recognizes the agent in it ("" when the
-// session was already live and is focused already). live is the pane the
-// chosen row is live in (markLive), "" for none: herdr knows a live session
-// by id only, and the same id may be in two accounts, so only the row that
-// carries the pane goes there; any other runs line (resumeLine), its own
-// command.
-func openInHerdr(run runner, live, cwd, line string) (string, error) {
-	if live != "" {
-		_, err := run("agent", "focus", live)
-		return "", err
-	}
+// session was already live and is focused already). herdr knows a live
+// session by id only, and the same id may be in two accounts:
+//   - live is the pane the chosen row was marked live in (markLive): it is
+//     focused if it still runs that session;
+//   - when the id is unique in the list (lookup), any pane running it now
+//     is focused, so a session that went live while the popup was open, or
+//     that the first pane list missed, is not started twice;
+//   - otherwise the row's own command (line, resumeLine) runs, also when
+//     the pane it was marked live in is gone.
+func openInHerdr(run runner, live, id string, lookup bool, cwd, line string) (string, error) {
 	panes, err := listPanes(run)
 	if err != nil {
 		return "", fmt.Errorf("herdr pane list: %w", err)
+	}
+	for _, p := range panes {
+		runs := p.AgentSession != nil && p.AgentSession.Value == id
+		if runs && (p.PaneID == live || lookup) {
+			_, err := run("agent", "focus", p.PaneID)
+			return "", err
+		}
 	}
 
 	ws := ""

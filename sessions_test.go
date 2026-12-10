@@ -140,6 +140,9 @@ func TestLoadSessionsAccounts(t *testing.T) {
 		t.Errorf("one cache for every account, got %d entries", len(c))
 	}
 
+	if !byFile[mine].dupID || !byFile[theirs].dupID || sessions[0].dupID {
+		t.Errorf("duplicate ids: %v %v %v", byFile[mine].dupID, byFile[theirs].dupID, sessions[0].dupID)
+	}
 	// The live pane goes to the first session with that id, not to both.
 	markLive(sessions, map[string]string{"same-id": "w1:p1"})
 	if sessions[1].pane != "w1:p1" || sessions[2].pane != "" {
@@ -243,12 +246,18 @@ func TestAccountsEdges(t *testing.T) {
 	}
 	writeTranscript(t, a[0].projectsDir, "-w", "x", userLine(home, "hi"), time.Now())
 	sessions, err := loadSessions(a, "")
-	if err != nil || len(sessions) != 1 || sessions[0].pin {
-		t.Fatalf("a single account must not pin the resume: %d, %v", len(sessions), err)
+	if err != nil || len(sessions) != 1 {
+		t.Fatalf("sessions = %d, %v", len(sessions), err)
 	}
+	// Alone, it still resumes with its own config dir: without the variable
+	// claude would open ~/.claude, which is not there.
 	t.Setenv("ASGOTOSESSION_OPENER", "")
-	if got := resumeLine(sessions[0]); got != "claude --resume x" {
-		t.Errorf("resume line = %q", got)
+	if got, want := resumeLine(sessions[0]), "CLAUDE_CONFIG_DIR="+shellQuote(a[0].configDir)+" claude --resume x"; got != want {
+		t.Errorf("resume line = %q, want %q", got, want)
+	}
+	argv, env := execPlan(sessions[0], []string{"HOME=" + home}, "")
+	if strings.Join(argv, "|") != "claude|--resume|x" || strings.Join(env, "|") != "HOME="+home+"|CLAUDE_CONFIG_DIR="+a[0].configDir {
+		t.Errorf("exec plan = %q %q", argv, env)
 	}
 
 	if err := os.MkdirAll(filepath.Join(home, ".claude-[w]", "projects"), 0o755); err != nil {

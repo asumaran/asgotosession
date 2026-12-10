@@ -338,21 +338,26 @@ Keybinding (user config): `prefix+y` / `ctrl+alt+h` → `plugin_action`
   the clipboard command, which is how the tests and the pty check log it.
 - **Paths** that do not fit lose their head, not their tail (`pathCells`), so
   the worktree name is always visible.
-- **Accounts when resuming**: with one account, or `CLAUDE_PROJECTS_DIR`,
-  the command is `claude --resume <id>` as always. With more (`session.pin`),
-  a herdr pane runs `CLAUDE_CONFIG_DIR=<dir> claude --resume <id>` for an
-  account other than personal and `(unset CLAUDE_CONFIG_DIR; claude --resume
-  <id>)` for personal (`resumeLine`); never `CLAUDE_CONFIG_DIR=$HOME/.claude`,
-  which is a new, unconfigured account. Outside herdr (`execPlan`) the default
-  launcher execs `$SHELL -ic '<that line>'`, so the user's `claude()` function
-  applies; an opener, or no `$SHELL`, is exec'd directly with the variable set
-  or removed. Every word is quoted for the shell (`shellQuote`). herdr knows a
-  live session by id only: with the same id in two accounts the first listed
-  takes the pane (`markLive`), and only the row that carries it (`s.pane`)
-  is focused there; any other row runs its own command (`resumeInHerdr`).
+- **Accounts when resuming** (`envMode`): an account with a config dir of
+  its own always resumes with `CLAUDE_CONFIG_DIR=<dir> claude --resume <id>`,
+  even as the only account (without it claude would open `~/.claude`).
+  Personal (`configDir` empty) gets `(unset CLAUDE_CONFIG_DIR; claude --resume
+  <id>)` when other accounts exist (`session.pin`), and the plain command when
+  it is alone; `CLAUDE_PROJECTS_DIR` is plain too (`resumeLine`). Never
+  `CLAUDE_CONFIG_DIR=$HOME/.claude`, which is a new, unconfigured account.
+  Outside herdr (`execPlan`) the plain command is exec'd directly; otherwise
+  the default launcher execs `$SHELL -ic '<that line>'`, so the user's
+  `claude()` function applies, and an opener, or no `$SHELL`, is exec'd
+  directly with the variable set or removed. Every word is quoted for the
+  shell (`shellQuote`). herdr knows a live session by id only: with the same
+  id in two accounts (`session.dupID`) the first listed takes the pane
+  (`markLive`), and only the row that carries it (`s.pane`) is focused there;
+  any other row runs its own command (`resumeInHerdr`).
 - **Resuming** happens after the TUI quits (quitting closes the popup and
-  anything printed after that is lost). Order in `openInHerdr`: the pane the
-  chosen row is live in (`s.pane`, from `agent_session.value`) → idle shell in the directory's
+  anything printed after that is lost). Order in `openInHerdr`, on a fresh
+  `pane list`: the pane the chosen row is live in (`s.pane`) if it still
+  runs that session (`agent_session.value`), or, for an id unique in the
+  list, any pane running it now → idle shell in the directory's
   space (`foreground_process_group_id == shell_pid`) → new tab in that space →
   new space. The space is found by `worktree.checkout_path`, else by any pane
   sitting in that directory. A missing directory never quits: the popup stays

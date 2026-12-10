@@ -36,6 +36,7 @@ type session struct {
 	last      time.Time
 	missing   bool   // cwd no longer exists
 	pane      string // herdr pane where the session is live, if any
+	dupID     bool   // another listed session has the same id (another account)
 }
 
 // accountTag is the account a row and the preview name: none for the
@@ -214,6 +215,7 @@ func loadSessions(accts []account, cachePath string) ([]*session, error) {
 		}
 		return a.file < b.file
 	})
+	markDuplicates(sessions)
 	if len(errs) > 0 {
 		msgs := make([]string, len(errs))
 		for i, e := range errs {
@@ -291,6 +293,17 @@ func workedIn(s *session, roots []string) bool {
 		}
 	}
 	return false
+}
+
+// markDuplicates flags the sessions whose id another one also has.
+func markDuplicates(sessions []*session) {
+	n := map[string]int{}
+	for _, s := range sessions {
+		n[s.id]++
+	}
+	for _, s := range sessions {
+		s.dupID = n[s.id] > 1
+	}
 }
 
 // markLive records the herdr pane each live session runs in. herdr names a
