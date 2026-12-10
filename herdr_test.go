@@ -2,6 +2,8 @@ package main
 
 import (
 	"errors"
+	"os"
+	"os/exec"
 	"strings"
 	"testing"
 )
@@ -53,11 +55,11 @@ const (
 
 func TestOpenLiveSessionJustFocuses(t *testing.T) {
 	f := &fakeHerdr{replies: map[string]string{"pane list": panesJSON}}
-	pane, err := openInHerdr(f.run, "live-id", "/repo", "claude --resume live-id")
+	pane, err := openInHerdr(f.run, "w1:p1", "/repo", "claude --resume live-id")
 	if err != nil || pane != "" {
 		t.Fatalf("pane = %q, err = %v", pane, err)
 	}
-	if !f.called("agent focus w1:p1") || f.called("pane run") {
+	if !f.called("agent focus w1:p1") || f.called("pane run") || f.called("pane list") {
 		t.Errorf("calls = %v", f.calls)
 	}
 }
@@ -66,7 +68,7 @@ func TestOpenReusesIdleShell(t *testing.T) {
 	f := &fakeHerdr{replies: map[string]string{
 		"pane list": panesJSON, "workspace list": spacesJSON, "pane process-info": idleJSON,
 	}}
-	pane, err := openInHerdr(f.run, "sid", "/repo", "claude --resume sid")
+	pane, err := openInHerdr(f.run, "", "/repo", "claude --resume sid")
 	if err != nil || pane != "w1:p2" {
 		t.Fatalf("pane = %q, err = %v", pane, err)
 	}
@@ -80,7 +82,7 @@ func TestOpenCreatesTabWhenShellBusy(t *testing.T) {
 		"pane list": panesJSON, "workspace list": spacesJSON, "pane process-info": busyJSON,
 		"tab create": newTabOut,
 	}}
-	pane, err := openInHerdr(f.run, "sid", "/repo", "claude --resume sid")
+	pane, err := openInHerdr(f.run, "", "/repo", "claude --resume sid")
 	if err != nil || pane != "w1:p9" {
 		t.Fatalf("pane = %q, err = %v", pane, err)
 	}
@@ -94,7 +96,7 @@ func TestOpenFindsSpaceByPaneCwd(t *testing.T) {
 	f := &fakeHerdr{replies: map[string]string{
 		"pane list": panesJSON, "workspace list": spacesJSON, "pane process-info": idleJSON,
 	}}
-	pane, err := openInHerdr(f.run, "sid", "/other", "claude --resume sid")
+	pane, err := openInHerdr(f.run, "", "/other", "claude --resume sid")
 	if err != nil || pane != "w2:p1" {
 		t.Fatalf("pane = %q, err = %v", pane, err)
 	}
@@ -107,7 +109,7 @@ func TestOpenCreatesSpace(t *testing.T) {
 	f := &fakeHerdr{replies: map[string]string{
 		"pane list": panesJSON, "workspace list": spacesJSON, "workspace create": newTabOut,
 	}}
-	pane, err := openInHerdr(f.run, "sid", "/brand/new-dir", "claude --resume sid")
+	pane, err := openInHerdr(f.run, "", "/brand/new-dir", "claude --resume sid")
 	if err != nil || pane != "w1:p9" {
 		t.Fatalf("pane = %q, err = %v", pane, err)
 	}
@@ -118,13 +120,13 @@ func TestOpenCreatesSpace(t *testing.T) {
 
 func TestOpenReportsErrors(t *testing.T) {
 	f := &fakeHerdr{replies: map[string]string{"pane list": "ERR"}}
-	if _, err := openInHerdr(f.run, "sid", "/repo", "claude --resume sid"); err == nil {
+	if _, err := openInHerdr(f.run, "", "/repo", "claude --resume sid"); err == nil {
 		t.Error("want an error when pane list fails")
 	}
 	f = &fakeHerdr{replies: map[string]string{
 		"pane list": panesJSON, "workspace list": spacesJSON, "workspace create": `{"result":{}}`,
 	}}
-	if _, err := openInHerdr(f.run, "sid", "/nowhere", "claude --resume sid"); err == nil {
+	if _, err := openInHerdr(f.run, "", "/nowhere", "claude --resume sid"); err == nil {
 		t.Error("want an error when herdr reports no pane")
 	}
 }
@@ -206,9 +208,46 @@ func TestExecPlan(t *testing.T) {
 func TestShellQuote(t *testing.T) {
 	for in, want := range map[string]string{
 		"plain-word_1.2": "plain-word_1.2", "": "''", "a b": "'a b'", "it's": `'it'\''s'`, "$HOME": "'$HOME'",
+		"=ls": "'=ls'", "a=b": "a=b",
 	} {
 		if got := shellQuote(in); got != want {
 			t.Errorf("shellQuote(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
+// TestResumeLineInAShell runs the line a herdr pane gets through sh, and zsh
+// when there is one, with a claude() function that prints what it got: the
+// words arrive whole (an id starting with "=", a config dir with spaces) and
+// CLAUDE_CONFIG_DIR is the session's account's, or unset for personal.
+func TestResumeLineInAShell(t *testing.T) {
+	t.Setenv("ASGOTOSESSION_OPENER", "")
+	t.Setenv("CLAUDE_CONFIG_DIR", "/bogus")
+	const fn = `claude() { for a in "$@"; do printf '<%s>' "$a"; done; printf ' %s\n' "${CLAUDE_CONFIG_DIR-unset}"; }; `
+	cases := []struct {
+		s    *session
+		want string
+	}{
+		{&session{id: "=ls", pin: true, account: "syft", configDir: "/tmp/my accounts/.claude-syft"}, "<--resume><=ls> /tmp/my accounts/.claude-syft"},
+		{&session{id: "=ls", pin: true, account: "personal"}, "<--resume><=ls> unset"},
+		{&session{id: "it's here"}, "<--resume><it's here> /bogus"},
+	}
+	for _, sh := range []string{"sh", "zsh"} {
+		bin, err := exec.LookPath(sh)
+		if err != nil {
+			if sh == "sh" {
+				t.Fatal("no sh")
+			}
+			continue
+		}
+		for _, c := range cases {
+			line := resumeLine(c.s)
+			cmd := exec.Command(bin, "-c", fn+line)
+			cmd.Env = append(os.Environ(), "CLAUDE_CONFIG_DIR=/bogus")
+			out, err := cmd.CombinedOutput()
+			if got := strings.TrimSpace(string(out)); err != nil || got != c.want {
+				t.Errorf("%s -c %q: %q (%v), want %q", sh, line, got, err, c.want)
+			}
 		}
 	}
 }

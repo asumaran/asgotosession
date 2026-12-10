@@ -38,6 +38,16 @@ type session struct {
 	pane      string // herdr pane where the session is live, if any
 }
 
+// accountTag is the account a row and the preview name: none for the
+// personal account (or the override), which resume with CLAUDE_CONFIG_DIR
+// unset. Told by the config dir, not the name: ~/.claude-personal is named.
+func (s *session) accountTag() string {
+	if s.configDir == "" {
+		return ""
+	}
+	return s.account
+}
+
 // label is what the title column shows.
 func (s *session) label() string {
 	switch {
@@ -87,16 +97,18 @@ func loadSessions(accts []account, cachePath string) ([]*session, error) {
 	var files []string
 	owner := map[string]int{} // transcript -> index in accts
 	var errs []error
+	var failed []string // projects dirs that could not be listed
 	found := 0
 	for i, a := range accts {
-		if _, err := os.ReadDir(a.projectsDir); err != nil {
+		m, err := transcriptsIn(a.projectsDir)
+		if err != nil {
 			if !os.IsNotExist(err) {
 				errs = append(errs, err)
+				failed = append(failed, a.projectsDir)
 			}
 			continue
 		}
 		found++
-		m, _ := filepath.Glob(filepath.Join(a.projectsDir, "*", "*.jsonl"))
 		for _, f := range m {
 			owner[f] = i
 		}
@@ -112,7 +124,7 @@ func loadSessions(accts []account, cachePath string) ([]*session, error) {
 	}
 	fresh := make(map[string]cacheEntry, len(files))
 	var mu sync.Mutex
-	dirty := len(cache) != len(files)
+	dirty := false
 
 	jobs := make(chan string)
 	var wg sync.WaitGroup
@@ -149,8 +161,21 @@ func loadSessions(accts []account, cachePath string) ([]*session, error) {
 	close(jobs)
 	wg.Wait()
 
-	if cachePath != "" && dirty {
-		saveCache(cachePath, fresh)
+	if cachePath != "" {
+		// An account that could not be listed keeps what the cache knew of
+		// it: a passing error must not throw valid entries away.
+		save := make(map[string]cacheEntry, len(fresh))
+		for f, e := range fresh {
+			save[f] = e
+		}
+		for f, e := range cache {
+			if _, ok := save[f]; !ok && underAny(f, failed) {
+				save[f] = e
+			}
+		}
+		if dirty || len(save) != len(cache) {
+			saveCache(cachePath, save)
+		}
 	}
 
 	pin := len(accts) > 1
@@ -197,6 +222,40 @@ func loadSessions(accts []account, cachePath string) ([]*session, error) {
 		return sessions, errors.New(strings.Join(msgs, "; ")) // one line: it goes in a row of the frame
 	}
 	return sessions, nil
+}
+
+// transcriptsIn lists the transcripts of a projects dir: the .jsonl files
+// one level down (deeper ones belong to subagents). Read with os.ReadDir, not
+// a glob, so no character of the path is taken as a pattern.
+func transcriptsIn(projects string) ([]string, error) {
+	dirs, err := os.ReadDir(projects)
+	if err != nil {
+		return nil, err
+	}
+	var out []string
+	for _, d := range dirs {
+		dir := filepath.Join(projects, d.Name())
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			continue // a file, or a project dir that cannot be read
+		}
+		for _, e := range entries {
+			if !e.IsDir() && strings.HasSuffix(e.Name(), ".jsonl") {
+				out = append(out, filepath.Join(dir, e.Name()))
+			}
+		}
+	}
+	return out, nil
+}
+
+// underAny reports whether path is inside one of dirs.
+func underAny(path string, dirs []string) bool {
+	for _, d := range dirs {
+		if insideDir(d, path) {
+			return true
+		}
+	}
+	return false
 }
 
 // visibleSessions applies the two list modes: all also lists sessions whose

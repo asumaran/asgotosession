@@ -29,9 +29,9 @@ popup, same fuzzy search.
 
 Claude Code (the `claude` CLI), macOS or Linux and, for the popup, herdr >= 0.7.5.
 The sessions are read from the transcripts Claude Code already keeps, for
-every account on the machine: `~/.claude/projects` and the `projects/` dir of
-each `~/.claude-<name>` (a `CLAUDE_CONFIG_DIR` of its own); there is nothing
-to set up. `CLAUDE_PROJECTS_DIR` points it at one other directory instead.
+every account on the machine: `~/.claude/projects` (when `~/.claude` exists)
+and the `projects/` dir of each `~/.claude-<name>` (a `CLAUDE_CONFIG_DIR` of
+its own); there is nothing to set up. `CLAUDE_PROJECTS_DIR` points it at one other directory instead.
 
 ## Install
 
@@ -123,7 +123,8 @@ applies; with `ASGOTOSESSION_OPENER`, or without `$SHELL`, the command runs
 directly with the variable set or removed. With one account, or with
 `CLAUDE_PROJECTS_DIR`, the command is the plain one. herdr knows a live session
 by id only: if two accounts hold the same id, the first one listed is the one
-marked live.
+marked live, and only that row goes to the live pane; `enter` on the other
+runs its own account's command.
 
 A session whose directory is gone cannot be resumed (Claude Code resumes from
 the directory the session started in); the popup stays up and says so.

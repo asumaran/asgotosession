@@ -21,26 +21,48 @@ type account struct {
 
 const personalAccount = "personal"
 
-// accounts lists the accounts, personal first and the rest by name. With
-// CLAUDE_PROJECTS_DIR there is exactly one, without a name or a config dir:
-// resuming then works as it did before accounts existed.
+// accounts lists the accounts: personal (~/.claude, when it exists) first and
+// the rest by name. With CLAUDE_PROJECTS_DIR there is exactly one, without a
+// name or a config dir: resuming then works as it did before accounts
+// existed. So it does with a single account of any kind (loadSessions pins
+// the account only when there are more). With no account on disk the
+// personal one is listed, so the list says where transcripts were looked for.
 func accounts() []account {
 	if p := os.Getenv("CLAUDE_PROJECTS_DIR"); p != "" {
+		if abs, err := filepath.Abs(p); err == nil {
+			p = abs // the cache file is named after it: one spelling per dir
+		}
 		return []account{{projectsDir: p}}
 	}
 	home := homeDir()
-	out := []account{{name: personalAccount, projectsDir: filepath.Join(home, ".claude", "projects")}}
-	dirs, _ := filepath.Glob(filepath.Join(home, ".claude-*"))
-	sort.Strings(dirs)
-	for _, d := range dirs {
+	personal := account{name: personalAccount, projectsDir: filepath.Join(home, ".claude", "projects")}
+	var out []account
+	if dirExists(filepath.Join(home, ".claude")) {
+		out = append(out, personal)
+	}
+	// os.ReadDir, not a glob: a dir name is taken literally, never as a
+	// pattern (.claude-[work] is a name).
+	entries, _ := os.ReadDir(home)
+	names := make([]string, 0, len(entries))
+	for _, e := range entries {
+		if strings.HasPrefix(e.Name(), ".claude-") && len(e.Name()) > len(".claude-") {
+			names = append(names, e.Name())
+		}
+	}
+	sort.Strings(names)
+	for _, n := range names {
+		d := filepath.Join(home, n)
 		if !dirExists(filepath.Join(d, "projects")) {
 			continue // ~/.claude-*.json and the like, or a dir that never held a session
 		}
 		out = append(out, account{
-			name:        strings.TrimPrefix(filepath.Base(d), ".claude-"),
+			name:        strings.TrimPrefix(n, ".claude-"),
 			configDir:   d,
 			projectsDir: filepath.Join(d, "projects"),
 		})
+	}
+	if len(out) == 0 {
+		return []account{personal}
 	}
 	return out
 }

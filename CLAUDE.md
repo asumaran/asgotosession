@@ -24,8 +24,10 @@ attaches the `asgotosession-<os>-<arch>` binaries (macOS and Linux, arm64 and am
 
 `<account dir>/projects/<project>/<session id>.jsonl`, written by Claude
 Code, one JSON object per line, compact (no space after `:`). The accounts
-(`accounts.go`) are `~/.claude` (`personal`) and every `~/.claude-<name>` with
-a `projects/` dir, found on disk, no fixed list; a session belongs to the
+(`accounts.go`) are `~/.claude` (`personal`, when that dir exists) and every
+`~/.claude-<name>` with a `projects/` dir, found on disk with `os.ReadDir` (a
+name is never a glob pattern), no fixed list; personal is told by its config
+dir being unset, not by its name (`session.accountTag`); a session belongs to the
 account whose dir holds its transcript, whatever repo it ran in. The override
 `CLAUDE_PROJECTS_DIR` is one account without a name or a config dir. Only
 files at that depth are sessions; deeper ones are subagent transcripts. What
@@ -282,14 +284,20 @@ Keybinding (user config): `prefix+y` / `ctrl+alt+h` → `plugin_action`
   line and candidate prompt lines. Transcripts run to tens of megabytes and
   almost every line is a message body; decoding them all is what made the bash
   version need `rg`. A key inside a message body is escaped (`\"cwd\":`), so
-  the raw match only ever hits real keys.
+  the raw match only ever hits real keys. A cwd value already seen is known
+  by its raw, still-encoded spelling, so a line that repeats it is not
+  decoded; the decoded dirs are deduplicated apart. Any line may carry a cwd
+  (title lines too); `api-request*` and `data-flow-records` lines are skipped
+  whole, for cost.
 - **Disk cache**: `sessions-v2.json` in `HERDR_PLUGIN_STATE_DIR` (standalone:
   `~/.local/state/herdr/plugins/asumaran.asgotosession`), one file for every
   account, keyed by transcript path and valid while mtime and size match.
   With `CLAUDE_PROJECTS_DIR` it is `sessions-v2-<short hash of the dir>.json`,
-  so an override never replaces the cache of the accounts. The v1
+  so an override never replaces the cache of the accounts (a relative
+  override is made absolute first). The v1
   `sessions.json` (no `dirs`) is left alone: an older binary still reads it.
-  Entries of deleted transcripts are dropped on the next save.
+  Entries of deleted transcripts are dropped on the next save, but an
+  account that fails to list keeps its cached entries in what is saved.
   It is read and written through the shared `jsonfile.go`.
   Whether the directory still exists is NOT cached: it is checked every run.
 - **A query makes the list a search result**: rows are ranked, best match
@@ -308,7 +316,8 @@ Keybinding (user config): `prefix+y` / `ctrl+alt+h` → `plugin_action`
 - **Modes**: `ctrl+a`, the family's "list more" key, walks the scopes
   (`nextScope`): the sessions that worked in the directory the popup was
   opened from (`-here`; any of their `dirs` inside one of the `hereRoots`:
-  the directory and, at the root of a main checkout, its live worktrees, with
+  the directory and, at the root of a main checkout (its git dir is the
+  common one), its live worktrees (not those git marks prunable), with
   `+worktrees` on the border; inside a worktree only that worktree; git runs
   once, when the scope is first used, never per key),
   everywhere, everywhere plus the sessions whose directory is gone (`-all`),
@@ -339,10 +348,11 @@ Keybinding (user config): `prefix+y` / `ctrl+alt+h` → `plugin_action`
   applies; an opener, or no `$SHELL`, is exec'd directly with the variable set
   or removed. Every word is quoted for the shell (`shellQuote`). herdr knows a
   live session by id only: with the same id in two accounts the first listed
-  takes the pane (`markLive`, `openInHerdr`).
+  takes the pane (`markLive`), and only the row that carries it (`s.pane`)
+  is focused there; any other row runs its own command (`resumeInHerdr`).
 - **Resuming** happens after the TUI quits (quitting closes the popup and
-  anything printed after that is lost). Order in `openInHerdr`: pane where the
-  session is live (`agent_session.value`) → idle shell in the directory's
+  anything printed after that is lost). Order in `openInHerdr`: the pane the
+  chosen row is live in (`s.pane`, from `agent_session.value`) → idle shell in the directory's
   space (`foreground_process_group_id == shell_pid`) → new tab in that space →
   new space. The space is found by `worktree.checkout_path`, else by any pane
   sitting in that directory. A missing directory never quits: the popup stays

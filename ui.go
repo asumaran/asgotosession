@@ -397,10 +397,7 @@ func (m *model) sessionLine(r sessionRow, selected bool, width int) string {
 		pathW = 12
 	}
 	titleW := width - 2 - 1 - pathW - 1 - ageColW
-	acct := ""
-	if r.s.account != "" && r.s.account != personalAccount {
-		acct = r.s.account
-	}
+	acct := r.s.accountTag()
 	if titleW < 24 {
 		pathW, titleW = 0, max(8, titleW+pathW+1)
 	}
@@ -717,13 +714,17 @@ func (m model) leftColumn() string {
 	if len(m.rows) > 0 {
 		return m.listVP.View()
 	}
+	q := m.ti.Value()
+	if !hasTerms(q) {
+		q = "" // spaces, a bare ~ or ': not a query, so not "No matches"
+	}
 	if !m.here {
-		return emptyList(m.loadErr, m.ti.Value(), "No sessions yet", m.listW())
+		return emptyList(m.loadErr, q, "No sessions yet", m.listW())
 	}
 	// The reason is short enough for the default list; the key that widens
 	// the scope goes on a line of its own, as the help names it.
-	out := emptyList(m.loadErr, m.ti.Value(), "No sessions here", m.listW())
-	if m.loadErr == "" && m.ti.Value() == "" {
+	out := emptyList(m.loadErr, q, "No sessions here", m.listW())
+	if m.loadErr == "" && q == "" {
 		_, _, next := m.nextScope()
 		out += "\n" + stDim.Render(truncate(" ^a: "+next, m.listW()))
 	}

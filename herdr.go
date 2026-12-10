@@ -74,7 +74,8 @@ func listWorkspaces(run runner) ([]workspaceInfo, error) {
 	return resp.Result.Workspaces, nil
 }
 
-// liveSessions maps session id → pane for the sessions running right now.
+// liveSessions maps session id → pane for the sessions running right now;
+// an id live in more than one pane keeps the first.
 func liveSessions(run runner) map[string]string {
 	live := map[string]string{}
 	panes, err := listPanes(run)
@@ -82,7 +83,10 @@ func liveSessions(run runner) map[string]string {
 		return live
 	}
 	for _, p := range panes {
-		if p.AgentSession != nil && p.AgentSession.Value != "" {
+		if p.AgentSession == nil || p.AgentSession.Value == "" {
+			continue
+		}
+		if _, ok := live[p.AgentSession.Value]; !ok {
 			live[p.AgentSession.Value] = p.PaneID
 		}
 	}
@@ -193,31 +197,35 @@ func execPlan(s *session, environ []string, shell string) (argv, env []string) {
 	return argv, env
 }
 
-// shellQuote quotes a word for a POSIX shell when it needs it.
+// shellQuote quotes a word for a POSIX shell when it needs it. A leading
+// "=" needs it too: zsh expands =cmd to the command's path.
 func shellQuote(w string) string {
-	if w != "" && strings.Trim(w, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_@%+=:,./-") == "" {
+	if w != "" && !strings.HasPrefix(w, "=") && strings.Trim(w, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_@%+=:,./-") == "" {
 		return w
 	}
 	return "'" + strings.ReplaceAll(w, "'", `'\''`) + "'"
 }
 
-// openInHerdr puts the session on screen and returns the pane that still has
+// resumeInHerdr resumes the session the user chose, in herdr.
+func resumeInHerdr(run runner, s *session) (string, error) {
+	return openInHerdr(run, s.pane, s.cwd, resumeLine(s))
+}
+
+// openInHerdr puts a session on screen and returns the pane that still has
 // to take the focus once herdr recognizes the agent in it ("" when the
-// session was already live and is focused already). line is what the pane
-// runs (resumeLine). herdr knows a live session by id only: with the same id
-// in two accounts, the first pane that has it is the one focused.
-func openInHerdr(run runner, id, cwd, line string) (string, error) {
+// session was already live and is focused already). live is the pane the
+// chosen row is live in (markLive), "" for none: herdr knows a live session
+// by id only, and the same id may be in two accounts, so only the row that
+// carries the pane goes there; any other runs line (resumeLine), its own
+// command.
+func openInHerdr(run runner, live, cwd, line string) (string, error) {
+	if live != "" {
+		_, err := run("agent", "focus", live)
+		return "", err
+	}
 	panes, err := listPanes(run)
 	if err != nil {
 		return "", fmt.Errorf("herdr pane list: %w", err)
-	}
-
-	// Session already live in some pane: just go there.
-	for _, p := range panes {
-		if p.AgentSession != nil && p.AgentSession.Value == id {
-			_, err := run("agent", "focus", p.PaneID)
-			return "", err
-		}
 	}
 
 	ws := ""
@@ -314,7 +322,7 @@ func runResume(s *session) error {
 		}
 		return syscall.Exec(bin, argv, env)
 	}
-	pane, err := openInHerdr(herdrAct, s.id, s.cwd, resumeLine(s)) // it may create a space: the long timeout
+	pane, err := resumeInHerdr(herdrAct, s) // it may create a space: the long timeout
 	if err != nil {
 		return err
 	}

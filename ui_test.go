@@ -144,6 +144,14 @@ func TestEmptyListSaysWhy(t *testing.T) {
 	if next, _ := q.Update(tea.WindowSizeMsg{Width: 120, Height: 24}); strings.TrimSpace(ansi.Strip(next.(model).listLines()[1])) != "" {
 		t.Error("with a query, the scope key is not offered")
 	}
+	// A query without terms is no query: the same two lines.
+	for _, nq := range []string{"  ", "~", "'"} {
+		next, _ := press(m, typed(nq)...).Update(tea.WindowSizeMsg{Width: 120, Height: 24})
+		lines := next.(model).listLines()
+		if a, b := ansi.Strip(lines[0]), ansi.Strip(lines[1]); strings.TrimRight(a, " ") != " No sessions here" || strings.TrimRight(b, " ") != " ^a: everywhere" {
+			t.Errorf("query %q over an empty here: %q / %q", nq, a, b)
+		}
+	}
 	// A load error with sessions from other accounts goes to the foot and
 	// leaves the list's reasons alone.
 	part := newModel(sessions, "cannot read b", options{dir: "/nowhere", here: true})
@@ -201,6 +209,41 @@ func TestEnterQueuesResume(t *testing.T) {
 	}
 }
 
+// TestEnterOnTheUnmarkedDuplicate: the same id in two accounts, live in a
+// pane as the newest one; enter on the other runs that account's own
+// command, never focuses the pane of the first.
+func TestEnterOnTheUnmarkedDuplicate(t *testing.T) {
+	_, dir := fixture(t)
+	t.Setenv("ASGOTOSESSION_OPENER", "")
+	now := time.Now()
+	sessions := []*session{
+		{id: "live-id", file: "/a/-w/live-id.jsonl", account: "personal", pin: true, cwd: dir, title: "Mine", last: now},
+		{id: "live-id", file: "/b/-w/live-id.jsonl", account: "syft", configDir: "/h/.claude-syft", pin: true, cwd: dir, title: "Theirs", last: now.Add(-time.Hour)},
+	}
+	f := &fakeHerdr{replies: map[string]string{"pane list": panesJSON, "workspace list": spacesJSON, "workspace create": newTabOut}}
+	markLive(sessions, liveSessions(f.run))
+	if sessions[0].pane != "w1:p1" || sessions[1].pane != "" {
+		t.Fatalf("panes = %q, %q", sessions[0].pane, sessions[1].pane)
+	}
+	next, _ := press(newModel(sessions, "", options{}), keyDown).Update(keyEnter)
+	chosen := next.(model).chosen
+	if chosen != sessions[1] {
+		t.Fatalf("chosen = %+v", chosen)
+	}
+	f.calls = nil
+	if _, err := resumeInHerdr(f.run, chosen); err != nil {
+		t.Fatal(err)
+	}
+	if f.called("agent focus") || !f.called("pane run w1:p9 CLAUDE_CONFIG_DIR=/h/.claude-syft claude --resume live-id") {
+		t.Errorf("calls = %v", f.calls)
+	}
+	// The marked one goes to its pane.
+	f.calls = nil
+	if _, err := resumeInHerdr(f.run, sessions[0]); err != nil || !f.called("agent focus w1:p1") || f.called("pane run") {
+		t.Errorf("marked row: calls = %v, err = %v", f.calls, err)
+	}
+}
+
 func TestEnterOnMissingDirStays(t *testing.T) {
 	sessions, _ := fixture(t)
 	m := press(newModel(sessions, "", options{all: true}), keyDown, keyDown)
@@ -250,6 +293,7 @@ func TestSessionLine(t *testing.T) {
 func TestSessionLineAccount(t *testing.T) {
 	sessions, _ := fixture(t)
 	sessions[0].account, sessions[1].account = "syft", "personal"
+	sessions[0].configDir = "/h/.claude-syft"
 	m := newModel(sessions, "", options{})
 	for _, selected := range []bool{false, true} {
 		line := m.sessionLine(m.rows[0], selected, 80)
@@ -275,6 +319,13 @@ func TestSessionLineAccount(t *testing.T) {
 	if h := ansi.Strip(previewHeader(sessions[1], 80, m.home)); strings.Contains(h, "personal") {
 		t.Errorf("header names personal: %q", h)
 	}
+	// Personal is told by its config dir, not its name: ~/.claude-personal
+	// is another account and is named.
+	sessions[1].configDir = "/h/.claude-personal"
+	if h := ansi.Strip(previewHeader(sessions[1], 80, m.home)); !strings.Contains(h, "personal · ") {
+		t.Errorf("header of ~/.claude-personal = %q", h)
+	}
+	sessions[1].configDir = ""
 	// The account and the other directories are searchable.
 	sessions[1].dirs = []string{sessions[1].cwd, "/elsewhere/zqxjk"}
 	if rows := filterSessions(sessions, "syft", m.home); len(rows) != 1 || rows[0].s != sessions[0] {
@@ -788,19 +839,19 @@ func TestRunDumpQuery(t *testing.T) {
 		t.Fatalf("got %d matches, want 3:\n%s", len(lines), got)
 	}
 	last := 0
-	for i, title := range []string{"Plan the release", "An explanation", "pull and rebase"} {
+	for i, m := range []struct{ id, title string }{{"word", "Plan the release"}, {"inside", "An explanation"}, {"scattered", "pull and rebase"}} {
 		score, rest, _ := strings.Cut(strings.TrimSpace(lines[i]), "  ")
 		n, err := strconv.Atoi(score)
-		if err != nil || !strings.HasPrefix(rest, title) || !strings.HasSuffix(rest, " /w") {
-			t.Errorf("match %d is %q, want a score, %q and the directory", i, lines[i], title)
+		if err != nil || !strings.HasPrefix(rest, m.id+"  -  "+m.title) || !strings.HasSuffix(rest, " /w") {
+			t.Errorf("match %d is %q, want a score, the id, the account, %q and the directory", i, lines[i], m.title)
 		}
 		if i > 0 && n > last {
 			t.Errorf("score %d after %d, want the best first:\n%s", n, last, got)
 		}
 		last = n
 	}
-	// The matches replace the list: no session that does not match, no ids.
-	for _, not := range []string{"Zebra", "  scattered  ", "  word  "} {
+	// The matches replace the list: no session that does not match.
+	for _, not := range []string{"Zebra", "other"} {
 		if strings.Contains(got, not) {
 			t.Errorf("the query dump has %q, a piece of the full listing:\n%s", not, got)
 		}

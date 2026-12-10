@@ -102,18 +102,26 @@ func runDump(w io.Writer, sessions []*session, accts []account, opts options, to
 	fmt.Fprintf(w, "transcripts: %s (%s), %d resumable, %d shown (scope: %s), loaded in %s\n",
 		countOf(len(accts), "account"), accountNames(accts), len(sessions), len(visible), scope, took.Round(time.Millisecond))
 
-	if opts.query != "" {
-		fmt.Fprintf(w, "query %q:\n", opts.query)
-		for _, r := range filterSessions(visible, opts.query, home) {
-			fmt.Fprintf(w, "  %5d  %-40s %s\n", r.score, truncate(r.s.label(), 40), tildePath(r.s.cwd, home))
-		}
-		return
-	}
-
 	accW := 1
 	for _, s := range visible {
 		accW = max(accW, len(s.account))
 	}
+	acctOf := func(s *session) string {
+		if s.account == "" {
+			return "-"
+		}
+		return s.account
+	}
+
+	if opts.query != "" {
+		fmt.Fprintf(w, "query %q:\n", opts.query)
+		for _, r := range filterSessions(visible, opts.query, home) {
+			fmt.Fprintf(w, "  %5d  %s  %-*s  %-40s %s\n", r.score, r.s.id, accW, acctOf(r.s),
+				truncate(r.s.label(), 40), tildePath(r.s.cwd, home))
+		}
+		return
+	}
+
 	for _, s := range visible {
 		state := " "
 		switch {
@@ -122,12 +130,8 @@ func runDump(w io.Writer, sessions []*session, accts []account, opts options, to
 		case s.missing:
 			state = "x"
 		}
-		acct := s.account
-		if acct == "" {
-			acct = "-"
-		}
 		fmt.Fprintf(w, "%s %4s  %s  %-*s  %-50s %s\n", state, compactAge(s.last, now), s.id,
-			accW, acct, truncate(s.label(), 50), tildePath(s.cwd, home))
+			accW, acctOf(s), truncate(s.label(), 50), tildePath(s.cwd, home))
 	}
 }
 

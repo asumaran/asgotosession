@@ -217,6 +217,57 @@ func TestAccounts(t *testing.T) {
 	if a := accounts(); len(a) != 1 || a[0].name != "" || a[0].configDir != "" || a[0].projectsDir != "/p" {
 		t.Errorf("override = %+v", a)
 	}
+	// A relative override is made absolute: the cache is named after it.
+	t.Chdir(home)
+	t.Setenv("CLAUDE_PROJECTS_DIR", "rel/projects")
+	if a := accounts(); len(a) != 1 || a[0].projectsDir != filepath.Join(home, "rel", "projects") {
+		t.Errorf("relative override = %+v", a)
+	}
+}
+
+// TestAccountsEdges: no personal account without ~/.claude (one other
+// account alone resumes plainly); ~/.claude- with no name is no account; a
+// name that looks like a pattern is taken literally.
+func TestAccountsEdges(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("CLAUDE_PROJECTS_DIR", "")
+	for _, d := range []string{".claude-work/projects", ".claude-/projects"} {
+		if err := os.MkdirAll(filepath.Join(home, d), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	a := accounts()
+	if len(a) != 1 || a[0].name != "work" {
+		t.Fatalf("accounts = %+v, want work alone", a)
+	}
+	writeTranscript(t, a[0].projectsDir, "-w", "x", userLine(home, "hi"), time.Now())
+	sessions, err := loadSessions(a, "")
+	if err != nil || len(sessions) != 1 || sessions[0].pin {
+		t.Fatalf("a single account must not pin the resume: %d, %v", len(sessions), err)
+	}
+	t.Setenv("ASGOTOSESSION_OPENER", "")
+	if got := resumeLine(sessions[0]); got != "claude --resume x" {
+		t.Errorf("resume line = %q", got)
+	}
+
+	if err := os.MkdirAll(filepath.Join(home, ".claude-[w]", "projects"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	var names []string
+	for _, a := range accounts() {
+		names = append(names, a.name)
+	}
+	if strings.Join(names, ",") != "[w],work" {
+		t.Errorf("accounts = %v", names)
+	}
+
+	// Nothing on disk: the personal account, so the list says where it looked.
+	empty := t.TempDir()
+	t.Setenv("HOME", empty)
+	if a := accounts(); len(a) != 1 || a[0].name != personalAccount {
+		t.Errorf("no accounts = %+v", a)
+	}
 }
 
 // TestHereByALaterDir: a session that moved shows under every directory it
@@ -247,6 +298,118 @@ func TestHereByALaterDir(t *testing.T) {
 	}
 	if len(visibleSessions(sessions, false, []string{filepath.Join(root, "else")})) != 0 {
 		t.Error("listed under a directory it never worked in")
+	}
+
+	// Once the start dir is gone the session is missing: hidden under a dir
+	// it later worked in unless -all, and the same after a reload through
+	// the disk cache.
+	if err := os.Remove(start); err != nil {
+		t.Fatal(err)
+	}
+	cache := filepath.Join(root, "state", "sessions-v2.json")
+	for pass := 0; pass < 2; pass++ {
+		sessions, err := loadSessions([]account{{projectsDir: dir}}, cache)
+		if err != nil || len(sessions) != 1 || !sessions[0].missing {
+			t.Fatalf("pass %d: sessions = %d, %v", pass, len(sessions), err)
+		}
+		if strings.Join(sessions[0].dirs, ",") != start+","+filepath.Join(later, "sub") {
+			t.Errorf("pass %d: dirs = %q", pass, sessions[0].dirs)
+		}
+		if got := len(visibleSessions(sessions, false, []string{later})); got != 0 {
+			t.Errorf("pass %d: a session whose start dir is gone shows without -all", pass)
+		}
+		if got := len(visibleSessions(sessions, true, []string{later})); got != 1 {
+			t.Errorf("pass %d: with -all it shows under its later dir: %d", pass, got)
+		}
+	}
+}
+
+// TestDirsThroughTheCache: every dir of the sessions of two accounts comes
+// back the same from the disk cache, without scanning again.
+func TestDirsThroughTheCache(t *testing.T) {
+	root := t.TempDir()
+	a1, a2 := filepath.Join(root, "a1"), filepath.Join(root, "a2")
+	accts := []account{
+		{name: "personal", projectsDir: filepath.Join(root, ".claude", "projects")},
+		{name: "syft", configDir: filepath.Join(root, ".claude-syft"), projectsDir: filepath.Join(root, ".claude-syft", "projects")},
+	}
+	now := time.Now()
+	writeTranscript(t, accts[0].projectsDir, "-p", "one", userLine(a1, "x")+userLine(a2, "y"), now)
+	writeTranscript(t, accts[1].projectsDir, "-p", "two", userLine(a2, "x")+userLine(a1, "y"), now.Add(-time.Minute))
+	cache := filepath.Join(root, "state", "sessions-v2.json")
+	dirsOf := func() string {
+		sessions, err := loadSessions(accts, cache)
+		if err != nil || len(sessions) != 2 {
+			t.Fatalf("sessions = %d, %v", len(sessions), err)
+		}
+		return sessions[0].account + "=" + strings.Join(sessions[0].dirs, ",") + " " +
+			sessions[1].account + "=" + strings.Join(sessions[1].dirs, ",")
+	}
+	want := "personal=" + a1 + "," + a2 + " syft=" + a2 + "," + a1
+	if got := dirsOf(); got != want {
+		t.Errorf("scanned: %s, want %s", got, want)
+	}
+	// Poison the transcripts' content without touching mtime or size: what
+	// comes back now can only come from the cache.
+	c := loadCache(cache)
+	if len(c) != 2 {
+		t.Fatalf("cache has %d entries", len(c))
+	}
+	for f := range c {
+		st, _ := os.Stat(f)
+		os.WriteFile(f, make([]byte, st.Size()), 0o644)
+		os.Chtimes(f, st.ModTime(), st.ModTime())
+	}
+	if got := dirsOf(); got != want {
+		t.Errorf("from the cache: %s, want %s", got, want)
+	}
+}
+
+// TestCacheSurvivesAnUnreadableAccount: an account that fails to list keeps
+// its entries in the cache that is saved.
+func TestCacheSurvivesAnUnreadableAccount(t *testing.T) {
+	if os.Getuid() == 0 {
+		t.Skip("root reads everything")
+	}
+	root := t.TempDir()
+	accts := []account{
+		{name: "personal", projectsDir: filepath.Join(root, "ok")},
+		{name: "bad", configDir: filepath.Join(root, "bad"), projectsDir: filepath.Join(root, "bad", "projects")},
+	}
+	now := time.Now()
+	writeTranscript(t, accts[0].projectsDir, "-w", "a", userLine(root, "x"), now)
+	theirs := writeTranscript(t, accts[1].projectsDir, "-w", "b", userLine(root, "y"), now)
+	cache := filepath.Join(root, "state", "sessions-v2.json")
+	if _, err := loadSessions(accts, cache); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(accts[1].projectsDir, 0o000); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.Chmod(accts[1].projectsDir, 0o755) })
+	// A new transcript in the readable account makes the load save again.
+	writeTranscript(t, accts[0].projectsDir, "-w", "c", userLine(root, "z"), now)
+	sessions, err := loadSessions(accts, cache)
+	if err == nil || len(sessions) != 2 {
+		t.Fatalf("sessions = %d, err = %v", len(sessions), err)
+	}
+	c := loadCache(cache)
+	if _, ok := c[theirs]; !ok || len(c) != 3 {
+		t.Errorf("cache after a partial load: %d entries, the unreadable account's kept = %v", len(c), ok)
+	}
+}
+
+// TestLoadSessionsLiteralPath: an account dir whose name looks like a glob
+// pattern is listed as it is.
+func TestLoadSessionsLiteralPath(t *testing.T) {
+	root := t.TempDir()
+	dir := filepath.Join(root, ".claude-[work]", "projects")
+	writeTranscript(t, dir, "-w", "a", userLine(root, "x"), time.Now())
+	os.MkdirAll(filepath.Join(dir, "-w", "a", "subagents"), 0o755)
+	writeTranscript(t, filepath.Join(dir, "-w", "a"), "subagents", "deep", userLine(root, "y"), time.Now())
+	sessions, err := loadSessions([]account{{name: "[work]", projectsDir: dir}}, "")
+	if err != nil || len(sessions) != 1 || sessions[0].id != "a" {
+		t.Errorf("sessions = %d, %v; want the one transcript, not the subagent's", len(sessions), err)
 	}
 }
 

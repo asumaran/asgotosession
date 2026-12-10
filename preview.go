@@ -68,8 +68,8 @@ func previewHeader(s *session, width int, home string) string {
 	if s.branch != "" {
 		meta = s.branch + " · " + meta
 	}
-	if s.account != "" && s.account != personalAccount {
-		meta = s.account + " · " + meta
+	if tag := s.accountTag(); tag != "" {
+		meta = tag + " · " + meta
 	}
 	lines = append(lines, stDim.Render(truncate(meta, width)))
 	if s.pane != "" {
