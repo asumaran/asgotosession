@@ -97,7 +97,8 @@ are split by concern:
 - `herdr.go`: the herdr CLI behind a `runner` func (`herdrRun`, or `herdrAct`
   for `openInHerdr`, which may create a space; both of `herdrcli.go`, faked in
   tests):
-  `liveSessions`, `openInHerdr`, `resumeLine` / `execPlan` (the account
+  `liveSessions`, `openInHerdr` (with `openSpace` / `gitCheckout` for a
+  directory with no space), `resumeLine` / `execPlan` (the account
   contract, below), `awaitAgentFocus` / `detachAgentFocus`, `runResume`.
 - `filter.go`: fuzzy rows.
 - `match.go`: `findTight`/`tighten`, the fuzzy matcher with one correction: it
@@ -454,7 +455,17 @@ Keybinding (user config): `prefix+y` / `ctrl+alt+h` → `plugin_action`
   list, any pane running it now → idle shell in the directory's
   space (`foreground_process_group_id == shell_pid`) → new tab in that space →
   new space. The space is found by `worktree.checkout_path`, else by any pane
-  sitting in that directory. A missing directory never quits: the popup stays
+  sitting in that directory. The new space (`openSpace`): a directory inside
+  a git checkout (`gitCheckout`, one git call with `gitTimeout`, against the
+  session's cwd) opens with `worktree open --cwd <main checkout root> --path
+  <checkout top> --focus`, so herdr files a linked worktree under its repo
+  (herdr refuses a linked worktree as `--cwd`; the main checkout is the
+  directory holding the common git dir). The reply's `root_pane` runs the
+  command when the cwd is the checkout's top and the workspace is new;
+  otherwise (a subdirectory, or `already_open`) a `claude` tab with `--cwd
+  <cwd>` in the reply's `workspace`. Not a checkout, or `worktree open`
+  failing: `workspace create --cwd <cwd>`; once `worktree open` succeeded
+  nothing falls back (it would make a second space). A missing directory never quits: the popup stays
   open with a notice at the foot, in the error color, until the next key
   (`footLine`).
 - **Errors**: transcripts that cannot be listed are reported in the list in
@@ -492,7 +503,7 @@ Keybinding (user config): `prefix+y` / `ctrl+alt+h` → `plugin_action`
 
 Unit tests cover the pure logic with fixtures: transcript scanning, the disk
 cache, the accounts, the list modes (`hereRoots` against a real git repo in
-a temp dir), filtering, the four ways of resuming (through a fake `runner`),
+a temp dir), filtering, the four ways of resuming (through a fake `runner`; a new space for a git worktree against real repos in a temp dir),
 the account contract of the resume command, preview rendering and key
 handling, and content search: what is indexed, invalidation, failed and
 concurrent writes, pruning, the query semantics, stale results, and the

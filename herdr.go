@@ -294,20 +294,102 @@ func openInHerdr(run runner, live, id string, lookup bool, cwd, line string) (st
 				return "", err
 			}
 		}
-	} else {
-		out, err := run("workspace", "create", "--cwd", cwd, "--label", filepath.Base(cwd), "--focus")
-		if err != nil {
-			return "", fmt.Errorf("herdr workspace create: %w", err)
-		}
-		if pane, err = rootPaneID(out); err != nil {
-			return "", err
-		}
+	} else if pane, err = openSpace(run, cwd); err != nil {
+		return "", err
 	}
 
 	if _, err := run("pane", "run", pane, line); err != nil {
 		return "", fmt.Errorf("herdr pane run: %w", err)
 	}
 	return pane, nil
+}
+
+// openSpace opens a space for cwd, which has none, and returns the pane the
+// resume command runs in, sitting in cwd. A directory inside a git checkout
+// opens with `worktree open` from the repo's main checkout, so herdr files a
+// linked worktree under its repo in the sidebar and the main checkout as the
+// repo's own workspace (`workspace create` would make a top-level space of
+// its own). Anything else, or a `worktree open` that fails, gets
+// `workspace create` as before. Once `worktree open` succeeded nothing falls
+// back: that would leave a second space for the same directory.
+func openSpace(run runner, cwd string) (string, error) {
+	if co, ok := gitCheckout(cwd); ok {
+		if out, err := run("worktree", "open", "--cwd", co.root, "--path", co.top, "--focus"); err == nil {
+			return worktreePane(run, out, cwd, co.atTop)
+		}
+	}
+	out, err := run("workspace", "create", "--cwd", cwd, "--label", filepath.Base(cwd), "--focus")
+	if err != nil {
+		return "", fmt.Errorf("herdr workspace create: %w", err)
+	}
+	return rootPaneID(out)
+}
+
+// worktreePane is the pane to resume in after `worktree open` answered out:
+// the root pane of the workspace it just made, when that pane sits in cwd
+// (the checkout's top); otherwise (cwd is below the top, or the workspace
+// was already open and its root pane may be busy) a new tab in cwd.
+func worktreePane(run runner, out []byte, cwd string, atTop bool) (string, error) {
+	var resp struct {
+		Result struct {
+			Workspace struct {
+				WorkspaceID string `json:"workspace_id"`
+			} `json:"workspace"`
+			RootPane struct {
+				PaneID string `json:"pane_id"`
+			} `json:"root_pane"`
+			AlreadyOpen bool `json:"already_open"`
+		} `json:"result"`
+	}
+	if err := json.Unmarshal(out, &resp); err != nil {
+		return "", fmt.Errorf("herdr worktree open: %w", err)
+	}
+	r := resp.Result
+	if atTop && !r.AlreadyOpen && r.RootPane.PaneID != "" {
+		return r.RootPane.PaneID, nil
+	}
+	if r.Workspace.WorkspaceID == "" {
+		return "", fmt.Errorf("herdr did not report the opened workspace")
+	}
+	out, err := run("tab", "create", "--workspace", r.Workspace.WorkspaceID, "--cwd", cwd, "--label", "claude", "--focus")
+	if err != nil {
+		return "", fmt.Errorf("herdr tab create: %w", err)
+	}
+	return rootPaneID(out)
+}
+
+// checkout is where a directory sits in git: the root of its repo's main
+// checkout (what `worktree open` takes as --cwd; herdr refuses a linked
+// worktree there), the top of its own checkout, and whether the directory is
+// that top.
+type checkout struct {
+	root, top string
+	atTop     bool
+}
+
+// gitCheckout works out the checkout of dir with one git call, bounded by
+// gitTimeout. Not a work tree, or git failing, is not ok.
+func gitCheckout(dir string) (checkout, bool) {
+	real, err := filepath.EvalSymlinks(dir)
+	if err != nil {
+		return checkout{}, false
+	}
+	out, err := git(real, "rev-parse", "--path-format=absolute", "--show-toplevel", "--git-dir", "--git-common-dir")
+	if err != nil {
+		return checkout{}, false
+	}
+	lines := strings.Split(strings.TrimSpace(string(out)), "\n")
+	if len(lines) != 3 || lines[0] == "" {
+		return checkout{}, false
+	}
+	co := checkout{root: lines[0], top: lines[0], atTop: lines[0] == real}
+	// The main checkout is the one whose git dir is the common one (compared
+	// resolved, as hereRoots does); a linked worktree's main checkout is the
+	// directory that holds the common git dir.
+	if gitPath(real, lines[1]) != gitPath(real, lines[2]) {
+		co.root = filepath.Dir(gitPath(real, lines[2]))
+	}
+	return co, true
 }
 
 // awaitAgentFocus moves the focus onto the pane once herdr recognizes the

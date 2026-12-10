@@ -4,6 +4,7 @@ import (
 	"errors"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -300,5 +301,150 @@ func TestResumeLineInAShell(t *testing.T) {
 				t.Errorf("%s -c %q: %q (%v), want %q", sh, line, got, err, c.want)
 			}
 		}
+	}
+}
+
+// gitRepoWithWorktree makes a repo (main checkout) with a subdirectory and a
+// linked worktree with a subdirectory, all by their real paths.
+func gitRepoWithWorktree(t *testing.T) (repo, wt string) {
+	t.Helper()
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("no git")
+	}
+	base, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	repo = filepath.Join(base, "repo")
+	if err := os.MkdirAll(filepath.Join(repo, "sub"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	runGit(t, repo, "init", "-q", "-b", "main")
+	runGit(t, repo, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "init")
+	wt = filepath.Join(base, "wt", "feature")
+	runGit(t, repo, "worktree", "add", "-q", "-b", "feature", wt)
+	if err := os.MkdirAll(filepath.Join(wt, "sub"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	return repo, wt
+}
+
+const wtOpenOut = `{"result":{"type":"worktree_opened","workspace":{"workspace_id":"w8"},"root_pane":{"pane_id":"w8:p1"},"already_open":false}}`
+
+// TestOpenWorktreeSpace: a directory in a git checkout with no space opens
+// with `worktree open` from the main checkout, so herdr nests a linked
+// worktree under its repo; never `workspace create`.
+func TestOpenWorktreeSpace(t *testing.T) {
+	repo, wt := gitRepoWithWorktree(t)
+	cases := []struct {
+		name, cwd, open, pane, tab string
+	}{
+		{"linked worktree", wt, "worktree open --cwd " + repo + " --path " + wt + " --focus", "w8:p1", ""},
+		{"below a linked worktree", filepath.Join(wt, "sub"), "worktree open --cwd " + repo + " --path " + wt + " --focus", "w1:p9",
+			"tab create --workspace w8 --cwd " + filepath.Join(wt, "sub") + " --label claude --focus"},
+		{"main checkout", repo, "worktree open --cwd " + repo + " --path " + repo + " --focus", "w8:p1", ""},
+		{"below the main checkout", filepath.Join(repo, "sub"), "worktree open --cwd " + repo + " --path " + repo + " --focus", "w1:p9",
+			"tab create --workspace w8 --cwd " + filepath.Join(repo, "sub") + " --label claude --focus"},
+	}
+	for _, c := range cases {
+		f := &fakeHerdr{replies: map[string]string{
+			"pane list": panesJSON, "workspace list": spacesJSON, "worktree open": wtOpenOut, "tab create": newTabOut,
+		}}
+		pane, err := openInHerdr(f.run, "", "sid", true, c.cwd, "claude --resume sid")
+		if err != nil || pane != c.pane {
+			t.Errorf("%s: pane = %q, err = %v, calls %v", c.name, pane, err, f.calls)
+			continue
+		}
+		if !f.called(c.open) || f.called("workspace create") || !f.called("pane run "+c.pane+" claude --resume sid") {
+			t.Errorf("%s: calls = %v", c.name, f.calls)
+		}
+		if (c.tab == "") == f.called("tab create") || (c.tab != "" && !f.called(c.tab)) {
+			t.Errorf("%s: tab create: calls = %v", c.name, f.calls)
+		}
+	}
+}
+
+// TestOpenWorktreeAlreadyOpen: the checkout's workspace was open after all
+// (found by herdr, not by our lookup): its root pane may be busy, so the
+// command runs in a new tab there.
+func TestOpenWorktreeAlreadyOpen(t *testing.T) {
+	_, wt := gitRepoWithWorktree(t)
+	f := &fakeHerdr{replies: map[string]string{
+		"pane list": panesJSON, "workspace list": spacesJSON, "tab create": newTabOut,
+		"worktree open": strings.Replace(wtOpenOut, `"already_open":false`, `"already_open":true`, 1),
+	}}
+	pane, err := openInHerdr(f.run, "", "sid", true, wt, "X")
+	if err != nil || pane != "w1:p9" || !f.called("tab create --workspace w8 --cwd "+wt+" ") {
+		t.Errorf("pane = %q, err = %v, calls %v", pane, err, f.calls)
+	}
+}
+
+// TestOpenWorktreeFallsBack: `worktree open` failing leaves the old way,
+// a space of its own; a directory outside git never tries it.
+func TestOpenWorktreeFallsBack(t *testing.T) {
+	_, wt := gitRepoWithWorktree(t)
+	f := &fakeHerdr{replies: map[string]string{
+		"pane list": panesJSON, "workspace list": spacesJSON, "worktree open": "ERR", "workspace create": newTabOut,
+	}}
+	pane, err := openInHerdr(f.run, "", "sid", true, wt, "X")
+	if err != nil || pane != "w1:p9" || !f.called("worktree open") ||
+		!f.called("workspace create --cwd "+wt+" --label feature --focus") || !f.called("pane run w1:p9 X") {
+		t.Errorf("pane = %q, err = %v, calls %v", pane, err, f.calls)
+	}
+	plain, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	f = &fakeHerdr{replies: map[string]string{
+		"pane list": panesJSON, "workspace list": spacesJSON, "workspace create": newTabOut,
+	}}
+	if _, err := openInHerdr(f.run, "", "sid", true, plain, "X"); err != nil || f.called("worktree open") || !f.called("workspace create --cwd "+plain) {
+		t.Errorf("not a git dir: err = %v, calls %v", err, f.calls)
+	}
+	// Once worktree open succeeded, a reply without a workspace is an error,
+	// never a second space.
+	f = &fakeHerdr{replies: map[string]string{
+		"pane list": panesJSON, "workspace list": spacesJSON, "worktree open": `{"result":{}}`, "workspace create": newTabOut,
+	}}
+	if _, err := openInHerdr(f.run, "", "sid", true, wt, "X"); err == nil || f.called("workspace create") {
+		t.Errorf("empty worktree open reply: err = %v, calls %v", err, f.calls)
+	}
+}
+
+// TestOpenWorktreePrefersExistingSpace: a space already open for the
+// worktree is used as before; git and worktree open are never reached.
+func TestOpenWorktreePrefersExistingSpace(t *testing.T) {
+	_, wt := gitRepoWithWorktree(t)
+	spaces := strings.Replace(spacesJSON, `"checkout_path":"/repo"`, `"checkout_path":"`+wt+`"`, 1)
+	f := &fakeHerdr{replies: map[string]string{
+		"pane list": panesJSON, "workspace list": spaces, "pane process-info": busyJSON, "tab create": newTabOut,
+	}}
+	if _, err := openInHerdr(f.run, "", "sid", true, wt, "X"); err != nil || f.called("worktree open") ||
+		!f.called("workspace focus w1") || !f.called("tab create --workspace w1 --cwd "+wt) {
+		t.Errorf("err = %v, calls %v", err, f.calls)
+	}
+}
+
+func TestGitCheckout(t *testing.T) {
+	repo, wt := gitRepoWithWorktree(t)
+	for _, c := range []struct {
+		dir, root, top string
+		atTop          bool
+	}{
+		{repo, repo, repo, true},
+		{filepath.Join(repo, "sub"), repo, repo, false},
+		{wt, repo, wt, true},
+		{filepath.Join(wt, "sub"), repo, wt, false},
+	} {
+		co, ok := gitCheckout(c.dir)
+		if !ok || co.root != c.root || co.top != c.top || co.atTop != c.atTop {
+			t.Errorf("%s: %+v, %v", c.dir, co, ok)
+		}
+	}
+	if _, ok := gitCheckout(t.TempDir()); ok {
+		t.Error("a plain dir is no checkout")
+	}
+	if _, ok := gitCheckout("/no/such/dir"); ok {
+		t.Error("a missing dir is no checkout")
 	}
 }

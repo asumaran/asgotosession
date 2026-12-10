@@ -26,8 +26,17 @@ projects = os.path.join(home, ".claude", "projects")
 wt = os.path.join(home, "wt", "shop", "fix-ESHOP-551-structured-data")
 tool = os.path.join(home, "Developer", "tool")
 removed = os.path.join(home, "wt", "shop", "removed-branch")
-for d in (wt, tool):
+shop = os.path.join(home, "Developer", "shop")
+for d in (shop, tool):
     os.makedirs(d)
+# wt is a linked worktree of shop, so a session there with no space opens
+# under its repo (herdr worktree open), never as a space of its own.
+def sandbox_git(*args):
+    subprocess.run(["git", "-C", shop, *args], check=True, capture_output=True,
+                   env=dict(os.environ, GIT_CONFIG_GLOBAL="/dev/null", GIT_CONFIG_SYSTEM="/dev/null"))
+sandbox_git("init", "-q", "-b", "main")
+sandbox_git("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "init")
+sandbox_git("worktree", "add", "-q", "-b", "fix-ESHOP-551", wt)
 
 def write(path, text):
     os.makedirs(os.path.dirname(path), exist_ok=True)
@@ -69,7 +78,9 @@ claude = write(os.path.join(SANDBOX, "claude"),
 herdr = write(os.path.join(SANDBOX, "herdr"), """#!/bin/sh
 printf 'herdr|%%s\\n' "$*" >> "%s"
 case "$1 $2" in
-  "pane list") printf '{"result":{"panes":[{"pane_id":"w1:p1","workspace_id":"w1","cwd":"%s","agent":"claude","agent_session":{"value":"%s"}}]}}' ;;
+  "pane list") if [ -n "$STUB_NO_PANES" ]; then printf '{"result":{"panes":[]}}'; else
+    printf '{"result":{"panes":[{"pane_id":"w1:p1","workspace_id":"w1","cwd":"%s","agent":"claude","agent_session":{"value":"%s"}}]}}'; fi ;;
+  "worktree open") printf '{"result":{"type":"worktree_opened","workspace":{"workspace_id":"w8"},"root_pane":{"pane_id":"w8:p1"},"already_open":false}}' ;;
   "workspace list") printf '{"result":{"workspaces":[]}}' ;;
   "workspace create") printf '{"result":{"root_pane":{"pane_id":"w7:p1"}}}' ;;
   *) printf '{}' ;;
@@ -288,6 +299,16 @@ calls = s.calls(wait=1.0)
 check("herdr|workspace create --cwd %s --label tool --focus" % tool in calls, "the space is created: %r" % calls)
 check("herdr|pane run w7:p1 %s --resume %s" % (claude, PLAIN) in calls, "the resume command runs in the new pane")
 check("herdr|agent focus w7:p1" in calls, "the detached helper focuses the agent pane")
+
+# ---------- run 3a: inside herdr: a linked worktree with no space opens under its repo ----------
+s = Session(in_herdr=True, extra={"STUB_NO_PANES": "1"})
+s.start()
+s.send(ENTER, 0.3)
+check(s.finish() == 0, "clean exit after enter")
+calls = s.calls(wait=1.0)
+check("herdr|worktree open --cwd %s --path %s --focus" % (shop, wt) in calls, "the worktree opens from its repo: %r" % calls)
+check(not any("workspace create" in c for c in calls), "no top-level space for a worktree: %r" % calls)
+check("herdr|pane run w8:p1 %s --resume %s" % (claude, LIVE) in calls, "the resume command runs in the worktree's pane")
 
 # ---------- run 3b: a plugin pane: the foot names the pane's directory, not the process's ----------
 s = Session(in_herdr=True, plugin={"focused_pane_cwd": tool, "workspace_cwd": home})

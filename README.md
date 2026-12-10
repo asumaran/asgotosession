@@ -131,7 +131,13 @@ Inside herdr, `enter` picks the first of these that applies:
 2. The directory has a space and an idle shell sits in it, in that directory:
    `claude --resume <id>` runs there.
 3. The directory has a space: a new tab labelled `claude` opens in it.
-4. Otherwise a new space is created for the directory.
+4. Otherwise a new space opens for the directory. Inside a git checkout it
+   opens through herdr's worktree support, from the repo's main checkout, so
+   a linked worktree shows under its repo in the sidebar and the main
+   checkout as the repo's own workspace; when the session ran in a
+   subdirectory of the checkout, the command runs in a new tab there. Any
+   other directory, or a checkout herdr cannot open that way, gets a space of
+   its own.
 
 Outside herdr the process changes to the session's directory and becomes
 `claude --resume <id>`.
