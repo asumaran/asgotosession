@@ -197,10 +197,23 @@ def counter(f):
 def status(f): return f[0].strip("╭╮─ ").removesuffix("(dev)").rstrip()
 def helpline(f): return f[-2]
 def foot(f): return f[-2].strip("│ ").rstrip()
+def underlined(sess, text):
+    """Whether some occurrence of text on screen has every cell underlined."""
+    scr = sess.screen
+    for y in range(scr.lines):
+        cells = [scr.buffer[y][x] for x in range(scr.columns)]
+        chars = [(c.data, c.underscore) for c in cells if c.data]
+        line = "".join(d for d, _ in chars)
+        i = line.find(text)
+        while i >= 0:
+            if all(u for _, u in chars[i:i + len(text)]): return True
+            i = line.find(text, i + 1)
+    return False
 def dump(title, f):
     print("--- %s ---" % title)
     for i, l in enumerate(f): print("%2d|%s" % (i, l))
 
+CTRL_F = b"\x06"
 CTRL_A, CTRL_Y, ESC, ENTER, TAB, DOWN = b"\x01", b"\x19", b"\x1b", b"\r", b"\t", b"\x1b[B"
 
 print("== asgotosession pty driver (%dx%d) ==" % (COLS, ROWS))
@@ -387,6 +400,82 @@ s = Session(in_herdr=False, accounts=True, cwd=empty_dir, args=("-here",))
 f = s.start(); dump("empty here", f)
 check(left(f)[0].strip() == "No sessions here" and left(f)[1].strip() == "^a: everywhere", "an empty -here says why and how to widen it: %r" % left(f)[:2])
 s.send(b"q", 0.2); s.finish()
+
+# ---------- content search: transcripts in the real shape ----------
+# Real lines start with parentUuid and carry the type in the middle; a
+# prefix match on "type" would index nothing. One phrase only in an
+# assistant reply, one PR token only in a tool call, and many turns after
+# each so the preview's anchor is told from the end of the conversation.
+content_projects = os.path.join(SANDBOX, "content-projects")
+def real(typ, content):
+    return compact({"parentUuid": "p", "isSidechain": False, "userType": "external", "cwd": tool,
+                    "sessionId": "x", "type": typ, "message": {"role": typ, "content": content}})
+def turns_after(n):
+    out = []
+    for i in range(n):
+        out += [real("user", "follow-up question %d" % i), real("assistant", [{"type": "text", "text": "follow-up answer %d" % i}])]
+    return out
+def real_transcript(sid, lines, age):
+    path = write(os.path.join(content_projects, "-dev-tool", sid + ".jsonl"), "\n".join(lines) + "\n")
+    t = time.time() - age
+    os.utime(path, (t, t))
+REPLY, TOOLHIT, DECOY = "55555555-reply", "66666666-tool", "77777777-decoy"
+real_transcript(REPLY, [real("user", "plan the retention change"),
+                        real("assistant", [{"type": "text", "text": "We keep them with the quartz lantern approach, nothing else."}])] + turns_after(25), 100)
+real_transcript(TOOLHIT, [real("user", "check the pull request"),
+                          real("assistant", [{"type": "text", "text": "Looking."}, {"type": "tool_use", "id": "t1", "name": "Bash",
+                                             "input": {"command": "gh pr view https://github.com/acme/shop/pull/4242 --comments"}}]),
+                          real("user", [{"type": "tool_result", "tool_use_id": "t1", "content": "title: secret body text"}])] + turns_after(25), 200)
+real_transcript(DECOY, [real("user", "a lantern without the other word")], 300)
+content_env = {"CLAUDE_PROJECTS_DIR": content_projects}
+
+def dump_grep(q):
+    env = dict(os.environ, HOME=home, CLAUDE_PROJECTS_DIR=content_projects, XDG_CONFIG_HOME=os.path.join(home, ".config"),
+               XDG_STATE_HOME=os.path.join(SANDBOX, "grep-state"))
+    for k in ("HERDR_ENV", "HERDR_PLUGIN_STATE_DIR", "HERDR_PLUGIN_ENTRYPOINT_ID", "HERDR_PLUGIN_CONTEXT_JSON"):
+        env.pop(k, None)
+    r = subprocess.run([BIN, "-dump", "-all", "-grep", q], env=env, capture_output=True, text=True, cwd=SANDBOX)
+    return r.returncode, r.stdout.splitlines()
+code, out = dump_grep('"quartz lantern"')
+print("\n".join(out))
+check(code == 0 and out[0].startswith('grep "\\"quartz lantern\\"": 1 of 3') and out[1].startswith(REPLY)
+      and out[2].strip().startswith("a ") and "quartz lantern approach" in out[2],
+      "-dump -grep: the session, the block kind and an excerpt: %r" % out)
+code, out = dump_grep("pull/4242")
+check(len(out) == 3 and out[1].startswith(TOOLHIT) and out[2].strip().startswith("t ") and "acme/shop/pull/4242" in out[2]
+      and "secret body" not in "\n".join(out), "-dump -grep finds a token of a tool call, never its body: %r" % out)
+code, out = dump_grep("lantern quartz")
+check(len(out) == 3 and out[1].startswith(REPLY), "every term must appear, the decoy has only one: %r" % out)
+code, out = dump_grep("secret")
+check(len(out) == 1 and " 0 of 3" in out[0], "a tool result's body is not indexed: %r" % out)
+
+# The popup: ctrl+f, a phrase, the row, the preview on the hit with the term underlined.
+s = Session(in_herdr=False, extra=content_env)
+f = s.start()
+f = s.send(CTRL_F, 1.0); dump("content mode", f)
+check("[content]" in status(f) and prompt(f) == "asgotosession ❯ Search inside conversations…" and len([l for l in left(f) if l.strip()]) == 3,
+      "ctrl+f: the edge says content, the placeholder what it searches, no terms keep the list: %r %r" % (status(f), prompt(f)))
+f = s.send(b"lantern quartz", 1.2)   # not "q" first: q quits on an empty filter; dump("content hit", f)
+rows = [l for l in left(f) if l.strip()]
+prev = "\n".join(right(f))
+check(len(rows) == 1 and rows[0].startswith("▌") and "retention" in rows[0], "the one session with both words: %r" % rows)
+check("quartz lantern approach" in prev and "follow-up answer 24" not in prev, "the preview opens on the hit, not at the end:\n%s" % prev)
+check(underlined(s, "quartz"), "the term is underlined in the preview")
+s.send(b"q", 0.2)
+check(s.proc.poll() is None, "q is text while the query has terms")
+s.send(ESC, 0.2); s.finish()
+
+# -grep opens the popup on the result; the hit of a tool call; enter resumes it.
+s = Session(in_herdr=False, extra=content_env, args=("-grep", "pull/4242"))
+f = s.start(); s.pump(1.0); s.repaint(); f = s.frame(); dump("-grep popup", f)
+rows = [l for l in left(f) if l.strip()]
+prev = "\n".join(right(f))
+check(len(rows) == 1 and "check the pull request" in rows[0] and "[content]" in status(f), "-grep opens in content search on the result: %r" % rows)
+check("tool: https://github.com/acme/shop/pull/4242" in prev and "follow-up answer 24" not in prev,
+      "the preview shows the tool's tokens, anchored:\n%s" % prev)
+check(underlined(s, "pull/4242"), "the token is underlined")
+s.send(ENTER, 0.3)
+check(s.finish() == 0 and s.calls() == ["claude|%s|--resume %s|unset" % (tool, TOOLHIT)], "enter resumes the hit: %r" % s.calls())
 
 shutil.rmtree(SANDBOX, ignore_errors=True)
 print("\n%d failure(s)" % len(failures))

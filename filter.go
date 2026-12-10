@@ -11,8 +11,9 @@ import "strings"
 type sessionRow struct {
 	s        *session
 	score    int
-	titleIdx []int // matched bytes in the title column
-	pathIdx  []int // matched bytes in the ~ path
+	titleIdx []int       // matched bytes in the title column
+	pathIdx  []int       // matched bytes in the ~ path
+	hit      *contentHit // content search: where the conversation matched (convindex.go)
 }
 
 // filterSessions matches the query against each session's title, its ~ path

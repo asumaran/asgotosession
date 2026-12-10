@@ -38,6 +38,7 @@ type keyMap struct {
 	Nav      listNav
 	Open     key.Binding
 	Toggle   key.Binding
+	Content  key.Binding
 	Copy     key.Binding
 	Quit     key.Binding
 	PrevUp   key.Binding
@@ -53,7 +54,7 @@ type keyMap struct {
 // line stays short enough for a narrow popup (a cut line loses the quit keys
 // first).
 func (k keyMap) ShortHelp() []key.Binding {
-	return []key.Binding{k.Filter, k.Open, k.Toggle, k.Help, k.Quit}
+	return []key.Binding{k.Filter, k.Open, k.Toggle, k.Content, k.Help, k.Quit}
 }
 
 // FullHelp is the panel's list of keys, one column per group: the
@@ -62,7 +63,7 @@ func (k keyMap) FullHelp() [][]key.Binding {
 	return [][]key.Binding{
 		{k.Filter, k.PrevUp, k.Shrink},
 		{k.Nav.Up, k.Nav.PageUp, k.Nav.Top},
-		{k.Open, k.Toggle, k.Copy},
+		{k.Open, k.Toggle, k.Content, k.Copy},
 		{k.Help, k.Quit},
 	}
 }
@@ -72,6 +73,7 @@ func defaultKeys() keyMap {
 		Nav:      defaultListNav(),
 		Open:     key.NewBinding(key.WithKeys("enter"), key.WithHelp("enter", "resume")),
 		Toggle:   key.NewBinding(key.WithKeys("ctrl+a"), key.WithHelp("^a", "missing dirs")),
+		Content:  key.NewBinding(key.WithKeys("ctrl+f"), key.WithHelp("^f", "search conversations")),
 		Copy:     key.NewBinding(key.WithKeys("ctrl+y"), key.WithHelp("^y", "copy the session id")),
 		Quit:     key.NewBinding(key.WithKeys("esc"), key.WithHelp("esc/q", "quit")),
 		PrevUp:   key.NewBinding(key.WithKeys("shift+up"), key.WithHelp("⇧↑/⇧↓", "scroll preview")),
@@ -92,6 +94,12 @@ type options struct {
 	here  bool   // start narrowed to hereDir
 	dir   string // what "this dir" means: the directory the popup was opened from
 	query string // initial filter
+	// content opens in content search (-grep): the query is searched inside
+	// the conversations.
+	content bool
+	// prune lets the index drop the files of deleted transcripts: every
+	// default projects dir was listed in full.
+	prune bool
 }
 
 type model struct {
@@ -122,8 +130,20 @@ type model struct {
 	height int
 	split  int // the preview's share of the width, percent
 
+	// content search (convindex.go): a mode of its own, never remembered
+	content  bool
+	prune    bool       // the index may drop the files of deleted transcripts
+	ix       *convIndex // loaded once per use of the mode; nil until then
+	ixGen    int        // which load ix is: a result of an older one is stale
+	indexing bool
+	ixDone   int // transcripts indexed so far, for the foot
+	ixTotal  int
+	hitRows  []sessionRow // the last search's result
+	hitKey   searchKey    // what that search was for
+	seq      int          // the latest search scheduled; earlier ticks are dropped
+
 	// preview render cache
-	renders map[string]string
+	renders map[string]rendered
 	prevKey string
 
 	chosen *session // session to resume after quit (nil = none)
@@ -172,7 +192,9 @@ func newModel(sessions []*session, loadErr string, opts options) model {
 		help:     help.New(),
 		keys:     defaultKeys(),
 		split:    loadSplit(stateDir()),
-		renders:  map[string]string{},
+		renders:  map[string]rendered{},
+		content:  opts.content,
+		prune:    opts.prune,
 		width:    94,
 		height:   24,
 	}
@@ -186,6 +208,10 @@ func newModel(sessions []*session, loadErr string, opts options) model {
 	}
 	m.ti.SetValue(opts.query)
 	m.ti.CursorEnd()
+	if m.content {
+		m.indexing = true // Init starts it
+		m.syncPlaceholder()
+	}
 	m.syncHelp()
 	m.applyFilter()
 	m.resize()
@@ -274,7 +300,13 @@ func (m *model) workOutHere() {
 
 func (m *model) applyFilter() {
 	q := m.ti.Value()
-	m.rows = filterSessions(m.visible(), q, m.home)
+	if m.searching() {
+		// The rows of the last search stay until the next one is in; enter
+		// waits for it (pending).
+		m.rows = m.hitRows
+	} else {
+		m.rows = filterSessions(m.visible(), q, m.home)
+	}
 	m.cursor = 0
 	if len(m.rows) == 0 {
 		m.cursor = -1
@@ -330,8 +362,15 @@ const (
 	scopeMissing = "+ missing dirs"
 )
 
-// options is what the panel offers: the scope, which keeps ctrl+a. Without a
-// directory to narrow to there is no such value.
+// The values of the search option.
+const (
+	searchTitles        = "titles"
+	searchConversations = "conversations"
+)
+
+// options is what the panel offers: the scope, which keeps ctrl+a (without a
+// directory to narrow to there is no "this dir"), and what the query searches,
+// which keeps ctrl+f.
 func (m *model) options() []option {
 	values, cur := []string{scopeAll, scopeMissing}, 0
 	if m.all {
@@ -343,16 +382,38 @@ func (m *model) options() []option {
 			cur = 0
 		}
 	}
-	return []option{{id: "scope", label: "Sessions", values: values, cur: cur, key: "^a"}}
+	search := 0
+	if m.content {
+		search = 1
+	}
+	return []option{
+		{id: "scope", label: "Sessions", values: values, cur: cur, key: "^a"},
+		{id: "search", label: "Search", values: []string{searchTitles, searchConversations}, cur: search, key: "^f"},
+	}
 }
 
-// setOption moves to a scope and remembers it. The key and the panel both
-// come through here.
+// optionValue is the name of value v of the option id; "" when there is none.
+func (m *model) optionValue(id string, v int) string {
+	for _, o := range m.options() {
+		if o.id == id && v >= 0 && v < len(o.values) {
+			return o.values[v]
+		}
+	}
+	return ""
+}
+
+// setOption applies an option: the key and the panel both come through here.
 func (m *model) setOption(id string, v int) tea.Cmd {
-	if id != "scope" {
+	name := m.optionValue(id, v)
+	switch {
+	case name == "":
+		return nil
+	case id == "search":
+		return m.setContent(name == searchConversations)
+	case id != "scope":
 		return nil
 	}
-	name := m.options()[0].values[v]
+	// The scope moves and is remembered.
 	m.here, m.all = name == scopeHere, name == scopeMissing
 	if m.here {
 		m.workOutHere()
@@ -361,13 +422,152 @@ func (m *model) setOption(id string, v int) tea.Cmd {
 	m.syncHelp()
 	m.refilter(true)
 	m.renderList()
-	return m.updatePreview()
+	return tea.Batch(m.updatePreview(), m.scheduleSearch())
 }
 
-// syncHelp makes the toggle describe what pressing it would do next.
+// syncHelp makes the toggles describe what pressing them would do next.
 func (m *model) syncHelp() {
 	_, _, name := m.nextScope()
 	m.keys.Toggle.SetHelp("^a", name)
+	if m.content {
+		m.keys.Content.SetHelp("^f", "search titles")
+	} else {
+		m.keys.Content.SetHelp("^f", "search conversations")
+	}
+}
+
+// ---- content search ----
+
+// searchKey is what a content search was run for: a result is shown only
+// while all of it is still what the popup is searching.
+type searchKey struct {
+	query     string
+	here, all bool
+	gen       int
+}
+
+func (m *model) wantKey() searchKey {
+	return searchKey{query: m.ti.Value(), here: m.here, all: m.all, gen: m.ixGen}
+}
+
+// searching reports whether the list is a content search result: the mode
+// is on and the query has terms. Without terms the list is the plain one.
+func (m *model) searching() bool { return m.content && hasTerms(m.ti.Value()) }
+
+// pending reports whether the rows are not yet the result of the query as it
+// is: the index is being built, or the search has not come back.
+func (m *model) pending() bool { return m.searching() && m.hitKey != m.wantKey() }
+
+// syncPlaceholder says in the empty input what the query searches.
+func (m *model) syncPlaceholder() {
+	if m.content {
+		m.ti.Placeholder = "Search inside conversations…"
+	} else {
+		m.ti.Placeholder = "Search by title, directory, branch…"
+	}
+}
+
+// setContent turns content search on or off. The first time it goes on the
+// index is built (what is missing of it) and loaded, off the update loop.
+func (m *model) setContent(on bool) tea.Cmd {
+	if on == m.content {
+		return nil
+	}
+	m.content = on
+	m.hitRows, m.hitKey = nil, searchKey{}
+	m.syncPlaceholder()
+	m.syncHelp()
+	m.refilter(true)
+	m.renderList()
+	var start tea.Cmd
+	if on && m.ix == nil && !m.indexing {
+		m.indexing = true
+		start = indexCmd(indexDir(), m.sessions, m.prune)
+	}
+	return tea.Batch(start, m.updatePreview(), m.scheduleSearch())
+}
+
+// searchDebounce is how long typing must pause before a search runs.
+const searchDebounce = 150 * time.Millisecond
+
+type (
+	// indexProgressMsg and indexDoneMsg come from the build, through ch.
+	indexProgressMsg struct {
+		done, total int
+		ch          chan tea.Msg
+	}
+	indexDoneMsg struct {
+		ix   *convIndex
+		errs []error
+	}
+	searchTickMsg struct{ seq int }
+	searchDoneMsg struct {
+		key  searchKey
+		hits []contentHit
+	}
+)
+
+// indexCmd builds what is missing of the index, prunes it when allowed and
+// loads it. A tea.Cmd returns one message, so the build runs in a goroutine
+// that reports through a channel, and every progress message asks for the
+// next one (waitIndex).
+func indexCmd(dir string, sessions []*session, prune bool) tea.Cmd {
+	return func() tea.Msg {
+		ch := make(chan tea.Msg, 1)
+		go func() {
+			_, errs := buildIndex(dir, sessions, func(done, total int) {
+				select { // progress may be dropped; the end never is
+				case ch <- indexProgressMsg{done: done, total: total, ch: ch}:
+				default:
+				}
+			})
+			if prune {
+				_, _ = pruneIndex(dir, sessions)
+			}
+			ch <- indexDoneMsg{ix: loadIndex(dir, sessions), errs: errs}
+		}()
+		return <-ch
+	}
+}
+
+func waitIndex(ch chan tea.Msg) tea.Cmd { return func() tea.Msg { return <-ch } }
+
+// scheduleSearch runs the search of the query as it is once typing pauses,
+// unless the rows already are its result or the index is not loaded yet.
+func (m *model) scheduleSearch() tea.Cmd {
+	if !m.searching() || m.ix == nil || !m.pending() {
+		return nil
+	}
+	m.seq++
+	seq := m.seq
+	return tea.Tick(searchDebounce, func(time.Time) tea.Msg { return searchTickMsg{seq: seq} })
+}
+
+// searchCmd searches the index off the update loop.
+func (m *model) searchCmd() tea.Cmd {
+	ix, sessions, key := m.ix, m.visible(), m.wantKey()
+	return func() tea.Msg {
+		return searchDoneMsg{key: key, hits: searchIndex(ix, sessions, key.query)}
+	}
+}
+
+// showHits makes a search result the list: newest first, the cursor on the
+// first row, or still on the row it was on when only the scope or the index
+// changed.
+func (m *model) showHits(key searchKey, hits []contentHit) tea.Cmd {
+	file := ""
+	if s := m.current(); s != nil && key.query == m.hitKey.query {
+		file = s.file
+	}
+	rows := make([]sessionRow, len(hits))
+	for i := range hits {
+		rows[i] = sessionRow{s: hits[i].s, hit: &hits[i]}
+	}
+	m.hitRows, m.hitKey = rows, key
+	m.applyFilter()
+	m.keepCursorOn(file)
+	m.renderList()
+	return m.updatePreview()
 }
 
 // ---- list rendering ----
@@ -465,6 +665,14 @@ func (m *model) updatePreview() tea.Cmd {
 		return nil
 	}
 	key := previewKey(s.file, m.prevW())
+	hit := m.rows[m.cursor].hit
+	var terms []string
+	if hit != nil {
+		// The same session anchored elsewhere, or for other terms, is
+		// another render.
+		terms = contentTerms(m.hitKey.query)
+		key += "|" + m.hitKey.query + "|" + strconv.FormatInt(hit.anchor.off, 10) + ":" + strconv.Itoa(hit.anchor.ord)
+	}
 	if key == m.prevKey {
 		return nil
 	}
@@ -474,14 +682,22 @@ func (m *model) updatePreview() tea.Cmd {
 		return nil
 	}
 	m.prevVP.SetContent(stDim.Render("reading…"))
+	if hit != nil {
+		return renderAnchoredCmd(*s, *hit, terms, key, m.prevW())
+	}
 	return renderPreviewCmd(*s, key, m.prevW())
 }
 
-// showPreview lands on the end of the conversation: where it was left is
-// what tells one session from another.
-func (m *model) showPreview(content string) {
-	m.prevVP.SetContent(content)
-	m.prevVP.GotoBottom()
+// showPreview lands on the end of the conversation, where it was left, which
+// is what tells one session from another; a content search result lands on
+// the turn that matched.
+func (m *model) showPreview(r rendered) {
+	m.prevVP.SetContent(r.content)
+	if r.anchor < 0 {
+		m.prevVP.GotoBottom()
+		return
+	}
+	m.prevVP.SetYOffset(r.anchor)
 }
 
 // ---- resuming ----
@@ -506,7 +722,13 @@ func (m *model) queueResume(s *session) tea.Cmd {
 // Init starts no preview: the size is not known yet, and a render at a made-up
 // width is one nobody sees that holds a slot. The first tea.WindowSizeMsg
 // starts it, as in asgitlog.
-func (m model) Init() tea.Cmd { return textinput.Blink }
+// Opened in content search (-grep), it starts the index.
+func (m model) Init() tea.Cmd {
+	if m.content && m.ix == nil {
+		return tea.Batch(textinput.Blink, indexCmd(indexDir(), m.sessions, m.prune))
+	}
+	return textinput.Blink
+}
 
 func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch msg := msg.(type) {
@@ -517,11 +739,35 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, m.updatePreview()
 
 	case previewMsg:
-		m.renders[msg.key] = msg.content
+		m.renders[msg.key] = msg.rendered
 		if msg.key == m.prevKey {
-			m.showPreview(msg.content)
+			m.showPreview(msg.rendered)
 		}
 		return m, nil
+
+	case indexProgressMsg:
+		m.ixDone, m.ixTotal = msg.done, msg.total
+		return m, waitIndex(msg.ch)
+
+	case indexDoneMsg:
+		m.indexing, m.ix, m.ixDone, m.ixTotal = false, msg.ix, 0, 0
+		m.ixGen++
+		if n := len(msg.errs); n > 0 {
+			m.notice = plural(n, "transcript") + " could not be indexed: " + msg.errs[0].Error()
+		}
+		return m, m.scheduleSearch()
+
+	case searchTickMsg:
+		if msg.seq != m.seq || !m.pending() || m.ix == nil {
+			return m, nil // typing went on, or nothing is left to search
+		}
+		return m, m.searchCmd()
+
+	case searchDoneMsg:
+		if msg.key != m.wantKey() || !m.searching() {
+			return m, nil // the query, the scope, the mode or the index moved on
+		}
+		return m, m.showHits(msg.key, msg.hits)
 
 	case flashMsg:
 		return m, m.flash.set(string(msg))
@@ -589,9 +835,14 @@ func (m model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	case key.Matches(msg, m.keys.Quit):
 		return m, tea.Quit
 	case key.Matches(msg, m.keys.Open):
+		if m.pending() {
+			return m, nil // the rows are not the result of this query yet
+		}
 		return m, m.queueResume(m.current())
 	case key.Matches(msg, m.keys.Toggle):
 		return m, m.setOption("scope", nextValue(m.options(), "scope"))
+	case key.Matches(msg, m.keys.Content):
+		return m, m.setOption("search", nextValue(m.options(), "search"))
 	case key.Matches(msg, m.keys.Copy):
 		// The id is what `claude --resume` takes.
 		if s := m.current(); s != nil {
@@ -628,7 +879,7 @@ func (m model) toInput(msg tea.Msg) (tea.Model, tea.Cmd) {
 	}
 	m.refilter(false)
 	m.renderList()
-	return m, tea.Batch(cmd, m.updatePreview())
+	return m, tea.Batch(cmd, m.updatePreview(), m.scheduleSearch())
 }
 
 // overList reports whether a screen cell is inside the list.
@@ -673,6 +924,13 @@ func (m model) render() string {
 // the room the panel's key leaves: a long directory loses its head. Empty
 // when herdr gave none (paneCwd), and then the foot is the help.
 func (m model) context() string {
+	if m.indexing {
+		p := "indexing conversations…"
+		if m.ixTotal > 0 {
+			p = "indexing " + strconv.Itoa(m.ixDone) + "/" + strconv.Itoa(m.ixTotal) + "…"
+		}
+		return stInfo.Render(truncate(p, footRoom(m.help, m.keys, m.width-4)))
+	}
 	if m.hereDir == "" {
 		return ""
 	}
@@ -700,10 +958,14 @@ func (m model) status() string {
 	if m.all {
 		scope = append(scope, "+missing dirs")
 	}
-	if len(scope) == 0 {
-		return ""
+	var out []string
+	if len(scope) > 0 {
+		out = append(out, stScope.Render("["+strings.Join(scope, ", ")+"]"))
 	}
-	return stScope.Render("[" + strings.Join(scope, ", ") + "]")
+	if m.content {
+		out = append(out, stScope.Render("[content]"))
+	}
+	return strings.Join(out, " ")
 }
 
 // listLines is the list as exactly bodyH lines of listW cells.
@@ -717,6 +979,13 @@ func (m model) leftColumn() string {
 	q := m.ti.Value()
 	if !hasTerms(q) {
 		q = "" // spaces, a bare ~ or ': not a query, so not "No matches"
+	}
+	if m.pending() && m.loadErr == "" {
+		what := " Searching…"
+		if m.indexing {
+			what = " Indexing conversations…"
+		}
+		return stDim.Render(truncate(what, m.listW()))
 	}
 	if !m.here {
 		return emptyList(m.loadErr, q, "No sessions yet", m.listW())

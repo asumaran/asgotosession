@@ -13,7 +13,8 @@ transcript of every account that recorded a `cwd`, whose directory still
 exists unless the scope includes the missing ones.
 
 It only reads the transcripts. What it writes is its own: its settings (the
-panel's option and the list size) and its cache. The only things it runs are
+panel's option and the list size), its cache and the conversation index
+(`index/`, see Content search). The only things it runs are
 herdr CLI calls (or `claude --resume` outside herdr), after the TUI has quit.
 
 Distributed as a herdr plugin (`herdr plugin install asumaran/asgotosession`;
@@ -45,6 +46,15 @@ is read from each:
   caveats are wrapped in tags). Shown when there is no title.
 - Last activity: the file mtime.
 
+- Content search (`convindex.go`) reads more: every line that contains
+  `"type":"user"` or `"type":"assistant"` (anywhere in the line: real lines
+  start with `{"parentUuid":`), decoded and checked for its top-level type,
+  sidechains left out; of its `message.content` (a string, or a list of
+  typed blocks), the `text` blocks (typed by the user as for the first
+  prompt, or written by the assistant) and, of `tool_use` (`input`) and
+  `tool_result` (`content`) blocks, only the URLs, ticket keys and PR numbers
+  found in their strings.
+
 The format is owned by Claude Code: do not assume fields beyond these.
 
 ## Stack & layout
@@ -56,10 +66,16 @@ canonical `charm.land/<name>/v2` paths (the
 `github.com/charmbracelet/<name>/v2` spelling is rejected by `go get`). Files
 are split by concern:
 
-- `main.go`: flags (`-version`, `-dump`, `-all`, `-here`, `-query`, the
-  internal `-await-focus`), `tea.NewProgram`, post-quit `runResume`, `runDump`
-  (it writes to an `io.Writer`, so the tests read what `-dump` prints; its
-  first line counts the accounts and each row names its account).
+- `main.go`: flags (`-version`, `-dump`, `-all`, `-here`, `-query`, `-grep`,
+  `-index`, the internal `-await-focus`), `tea.NewProgram`, post-quit
+  `runResume`, `runDump` (it writes to an `io.Writer`, so the tests read what
+  `-dump` prints; its first line counts the accounts and each row names its
+  account), `runGrep` (`-dump -grep`) and `runIndex` (`-index`).
+- `convindex.go`: the conversation index content search reads: `lineBlocks`
+  (what a transcript line contributes), `buildIndex` / `buildOne` /
+  `writeIndexFile` (built lazily, one file per transcript), `pruneIndex`,
+  `loadIndex`, `contentTerms`, `searchIndex`, and the length-preserving case
+  fold (`foldBytes`) that lets an offset in folded text mark the original.
 - `accounts.go`: `accounts()`, the accounts on the machine (name, config
   dir, projects dir), and `accountNames`.
 - `sessions.go`: `loadSessions` (every account in one parallel scan, one
@@ -191,7 +207,9 @@ are split by concern:
   asgotopr, asgotoissues, asgotonotes and asgotochanged.
 - `ui.go`: the bubbletea model/Update/View, toggles, mouse, styles.
 - `preview.go`: session preview as a `tea.Cmd` (tail of the transcript,
-  prompts and replies only), render cache, and the instant header
+  prompts and replies only; for a content search hit, `renderAnchored`: the
+  turns around the block that matched, the block itself painted from the
+  index), render cache, and the instant header
   (`previewHeader`: title, directory, branch and id, live pane) that stays
   fixed above the conversation with one blank line under it.
 - `scripts/pty-check.py`: end-to-end TUI driver (see Testing).
@@ -203,6 +221,8 @@ go build -o asgotosession .    # plugin runs ./asgotosession from the repo root
 ./asgotosession -dump          # sessions as the popup would list them, no TTY
 ./asgotosession -dump -all     # include sessions whose directory is gone
 ./asgotosession -dump -query x # matches with scores
+./asgotosession -dump -grep x  # content matches: kind of turn and excerpt; the first line times build, load and search
+./asgotosession -index         # build the conversation index and exit (1 if any transcript failed)
 go vet ./... && go test ./...
 scripts/pty-check.py ./asgotosession   # end-to-end TUI check on a pty (python3 + pyte)
 herdr plugin link "$PWD"   # link does NOT run [[build]]; go build yourself
@@ -261,7 +281,8 @@ Keybinding (user config): `prefix+y` / `ctrl+alt+h` → `plugin_action`
   message takes the context's place (`footLine`): a flash for a moment (a
   confirmation in green, a key that could do nothing in the error color),
   else an error or a notice in the error color.
-  This tool's options are the scope `ctrl+a` walks: `options()` lists them as things stand and
+  This tool's options are the scope `ctrl+a` walks and what the query
+  searches (`Search: titles | conversations`, `ctrl+f`): `options()` lists them as things stand and
   `setOption` is the one place that changes a setting, for the panel and for
   the keys that kept a shortcut. A setting that is chosen once has no key of
   its own; the panel is where it lives.
@@ -327,9 +348,45 @@ Keybinding (user config): `prefix+y` / `ctrl+alt+h` → `plugin_action`
   directory); in a plain run it is the cwd. Without one the cycle leaves
   that step out. The scope is remembered (setting `scope`); `-here` and
   `-all` go before it. The toggle's help text names the scope it moves to next.
+- **Content search** (`ctrl+f`, `-grep`; `convindex.go`): a mode of its
+  own, not merged into the fuzzy filter, and not remembered between
+  openings. Terms are exact, case-insensitive substrings; every one must
+  appear in the session, and a double-quoted phrase within one block. With
+  no terms (`hasTerms`) the list is the plain one. The border over the input
+  adds `[content]` and the placeholder says what is searched.
+  - The index is built lazily: the first time the mode is used (or `-grep`,
+    `-index`), never when the popup opens. One file per transcript in
+    `<state dir>/index/<hash of the full transcript path>.idx`: a header
+    (`v1`, mtime, size, source path; valid while they match) and one record
+    per block: line offset, block ordinal, kind (`u` typed by the user, `a`
+    the assistant's text, `t` a tool block's URLs, ticket keys and PR numbers,
+    never its body) and the text on one line. Search reads only the text
+    field. A build reads the transcript up to the size it had when it
+    started and checks mtime and size again before publishing through
+    `writeIndexFile`, which reports its errors (not `writeFileAtomic`).
+  - The popup builds in a goroutine that reports through a channel; each
+    progress message re-dispatches the command that waits for the next.
+    The progress goes in the foot's context slot (`indexing 312/920…`), not
+    in `notice`. Then the index text of every session is loaded in memory,
+    case-folded, once per use of the mode, and searched there in a `tea.Cmd`
+    after a 150 ms pause in typing. A result is taken only while its query,
+    scope and index load (`searchKey`) are still the current ones; until
+    then the previous rows stay and `enter` does nothing.
+  - Results are only sessions the list contains, newest first. The anchor
+    is the block with most terms, the latest on a tie; the preview reads at
+    most 1 MB on each side of its line (straight from its offset when a
+    huge line comes before), shows up to 20 turns on each side, paints the
+    anchor from the index text (a `t` block as a dimmed `tool:` line, a
+    long turn clipped around the match, the ordinal picking one of two
+    blocks in a line), marks the terms with `highlight`, and opens with the
+    anchor at the top (`rendered.anchor`, also from the render cache).
+  - The index keeps conversation text after a transcript is deleted, until
+    a build that may prune: only after every default projects dir was listed
+    without error (never with `CLAUDE_PROJECTS_DIR`, never under `-here`),
+    and only files whose transcript is neither listed nor on disk.
 - **Keys vs. filter**: every printable key filters, so `q` quits only while
-  the filter is empty. `ctrl+a` is intercepted before the textinput (which
-  would treat it as line-start).
+  the filter is empty. `ctrl+a` and `ctrl+f` are intercepted before the
+  textinput (which would treat them as line-start and caret-forward).
 - **Copy**: `ctrl+y` copies the id of the session under the cursor (what
   `claude --resume` takes) with `copyCmd` (`clipboard.go`) and the foot
   flashes `copied <id>` in green, or `nothing to copy` and `copy failed: ...`
@@ -382,8 +439,9 @@ Keybinding (user config): `prefix+y` / `ctrl+alt+h` → `plugin_action`
   (`opener.go`).
 - **Preview** reads at most the last 2 MB, keeps the last 40 turns clipped to
   1200 runes each, skips tool calls, tool results, tagged harness entries and
-  sidechains, and lands scrolled to the bottom. Cached per (file, width,
-  mtime). A transcript that cannot be read shows the error through the
+  sidechains, and lands scrolled to the bottom (a content search hit lands
+  on its anchor, see Content search). Cached per (file, width, mtime), plus
+  query and anchor for a hit. A transcript that cannot be read shows the error through the
   shared `errorBlock` (`text.go`). There is no markdown rendering, so the
   program never needs the terminal background color.
 - **Mouse**: the wheel follows the pointer, as in asgitlog: over the list
@@ -399,14 +457,19 @@ Unit tests cover the pure logic with fixtures: transcript scanning, the disk
 cache, the accounts, the list modes (`hereRoots` against a real git repo in
 a temp dir), filtering, the four ways of resuming (through a fake `runner`),
 the account contract of the resume command, preview rendering and key
-handling.
+handling, and content search: what is indexed, invalidation, failed and
+concurrent writes, pruning, the query semantics, stale results, and the
+preview anchored on a hit (`convindex_test.go`, `content_test.go`).
 
 For end-to-end verification without a TTY, `scripts/pty-check.py
 ./asgotosession` (python3 + `pyte`) spawns the binary on a pty, answers the
 terminal queries, replays keystrokes and asserts on pyte-rendered frames. It
 runs in a throwaway sandbox (fake `HOME`, synthetic transcripts via
 `CLAUDE_PROJECTS_DIR`, or two accounts under the fake `HOME` for the account
-runs, which assert the account prefix of the resume command; logging stubs as `ASGOTOSESSION_OPENER`,
+runs, which assert the account prefix of the resume command, and transcripts in the
+real shape, `parentUuid` first, for the content search runs, which assert the
+`-dump -grep` rows, the kind and excerpt, the row found in the popup, the
+preview on the hit and not at the end, and the underlined term; logging stubs as `ASGOTOSESSION_OPENER`,
 `HERDR_BIN_PATH` and `ASGOTOSESSION_CLIPBOARD`), so it never reads the real transcripts, never talks to a
 herdr server and never starts claude. Fixture transcripts must be compact
 JSON, like the real ones.

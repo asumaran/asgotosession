@@ -87,16 +87,40 @@ session.
 | --- | --- |
 | `enter` | resume the session |
 | `ctrl+y` | copy the session id (what `claude --resume` takes) to the clipboard; the foot confirms it |
+| `ctrl+f` | search inside the conversations instead of the titles, and back (see below) |
 | `ctrl+a` | list more: from the sessions that worked in the directory the popup was opened from (the `-here` start, see below) to everywhere, then also the sessions whose directory no longer exists, and around again. The scope is remembered; `-here` and `-all` go before it |
 | `↑/↓`, `ctrl+p`/`ctrl+n` | move the cursor |
 | PgDn/PgUp | move the cursor a page |
 | `alt+↑`/`alt+↓`, Home/End | top or bottom of the list |
 | `shift+↓`/`shift+↑`, mouse wheel over the preview | scroll the preview |
 | mouse wheel over the list | move the cursor |
-| `f1` | open the panel: the scope to change in place, and every key (`esc` closes it) |
+| `f1` | open the panel: the scope and what the query searches, to change in place, and every key (`esc` closes it) |
 | `shift+←`/`shift+→` | resize the list; the split is remembered (the list takes a quarter of the width by default) |
 | click | select a row |
 | `esc`, `ctrl+c`, `q` with an empty filter | quit |
+
+### Searching inside the conversations
+
+`ctrl+f` (or `Search: conversations` in the panel) switches the query from
+the titles to what was said in the sessions: your prompts, Claude's replies,
+and the URLs, ticket keys (`ESHOP-551`) and PR numbers (`#8972`,
+`pull/8972`) of its tool calls and results (never their bodies). The terms are
+exact, not fuzzy, and case does not matter. A session matches when every word
+appears somewhere in it; a phrase in double quotes (`"cleanup period"`) must
+appear within one turn. The results come newest first, the frame's top border
+adds `[content]`, and the preview opens on the turn that matched best (the
+one with most terms, the latest on a tie), the terms underlined; a match in a
+tool call shows as a dimmed `tool:` line with its tokens. With no terms the
+list is the usual one. `ctrl+f` again goes back to the titles; the mode is not
+remembered between openings.
+
+The first search builds an index of the conversations (a few seconds for
+about 900 transcripts; the foot counts them, `indexing 312/920…`), and later
+ones only index the transcripts that changed. Opening the popup never builds
+it. The index keeps the text of the conversations in the plugin state dir
+(`index/`, one file per transcript, about 55 MB for 900 transcripts); the file
+of a deleted transcript stays until the next build that lists every account
+in full, which removes it.
 
 ### Where a session is resumed
 
@@ -137,7 +161,8 @@ the directory the session started in); the popup stays up and says so.
 ### As a command
 
 ```
-asgotosession [-here] [-all] [query]
+asgotosession [-here] [-all] [-grep text] [query]
+asgotosession -index
 ```
 
 `-here` starts narrowed to the sessions that worked in the current directory
@@ -146,21 +171,25 @@ repository's main checkout it also takes in that repository's live worktrees,
 and inside a worktree it is that worktree alone. A session whose starting
 directory is gone stays hidden without `-all`. When nothing matches, the list
 says so and names the key that widens it. `-all` starts with the missing
-directories listed, and `query` is the initial filter.
+directories listed, and `query` is the initial filter. `-grep text` opens
+searching inside the conversations for `text`; `-index` builds what is missing
+of that index and exits (1 when some transcript could not be indexed).
 `ASGOTOSESSION_OPENER` replaces `claude` (a command line: a wrapper, or extra
 flags).
 
 ## Behavior notes
 
 - asgotosession only reads the transcripts. What it writes is its own: its
-  settings (the scope and the size of the list) and its cache.
+  settings (the scope and the size of the list), its cache and the
+  conversation index.
 - Transcripts that cannot be listed are reported in the list, in red; the
   popup still opens.
 - A transcript is scanned once for its directories, branch, title and first
   prompt, and the result is cached per (path, mtime, size) in the plugin state
   dir. About 900 transcripts (3 GB, four accounts) list in a third of a second
   the first time and in under 20 ms after that.
-- The preview reads only the last 2 MB of a transcript, off the UI loop.
+- The preview reads only the last 2 MB of a transcript, off the UI loop; for
+  a content search result, at most 1 MB on each side of the turn that matched.
 - A session resumes from the first directory it recorded, the one Claude
   Code resumes from, even if it moved around later; the later ones count for
   `-here` and for the filter.
@@ -174,6 +203,8 @@ go build -o asgotosession .   # local build (plugin runs ./asgotosession from th
 ./asgotosession -dump         # print the sessions as the popup would list them, with their account (no TTY)
 ./asgotosession -dump -all    # include the ones whose directory is gone
 ./asgotosession -dump -query eshop   # matches with their scores
+./asgotosession -dump -grep 'pull/8972'   # content matches, each with the kind of turn and an excerpt
+./asgotosession -index        # build the conversation index; says how many it built, failed and pruned
 ./asgotosession -version      # print the embedded version
 go vet ./... && go test ./...
 scripts/pty-check.py ./asgotosession   # end-to-end TUI check on a pty (python3 + pyte)
@@ -183,9 +214,12 @@ herdr plugin link "$PWD"   # register the working copy (no build step)
 `-dump` lists what the popup would: `-here` or `-all` when given, else the
 scope left chosen last time. The first line counts the accounts and says the
 scope (`transcripts: 4 accounts (personal, able, mas, syft), … (scope: everywhere)`).
+With `-grep` the first line times the index build, its load and the search
+apart, and each session is followed by the kind of the turn that matched
+(`u` you, `a` Claude, `t` a tool) and an excerpt around the term.
 
-Runtime state (the cache `sessions-v2.json`, the settings `scope` and
-`split-columns`) lives in `HERDR_PLUGIN_STATE_DIR`; standalone runs use the
+Runtime state (the cache `sessions-v2.json`, the conversation index `index/`,
+the settings `scope` and `split-columns`) lives in `HERDR_PLUGIN_STATE_DIR`; standalone runs use the
 same directory (`~/.local/state/herdr/plugins/asumaran.asgotosession/`).
 
 `CLAUDE_PROJECTS_DIR` points at another transcripts directory (one account,

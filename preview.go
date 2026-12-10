@@ -16,6 +16,7 @@ import (
 	"strings"
 
 	tea "charm.land/bubbletea/v2"
+	"charm.land/lipgloss/v2"
 	"github.com/charmbracelet/x/ansi"
 )
 
@@ -25,9 +26,16 @@ const (
 	previewTurnRunes = 1200
 )
 
-type previewMsg struct {
-	key     string
+// rendered is a preview: its content and the line it opens on, -1 for the
+// end of the conversation.
+type rendered struct {
 	content string
+	anchor  int
+}
+
+type previewMsg struct {
+	key string
+	rendered
 }
 
 // previewKey identifies a render. The mtime component makes stale renders
@@ -42,7 +50,18 @@ func previewKey(file string, width int) string {
 
 func renderPreviewCmd(s session, key string, width int) tea.Cmd {
 	return func() tea.Msg {
-		return previewMsg{key: key, content: renderSession(&s, width)}
+		return previewMsg{key: key, rendered: rendered{content: renderSession(&s, width), anchor: -1}}
+	}
+}
+
+func renderAnchoredCmd(s session, h contentHit, terms []string, key string, width int) tea.Cmd {
+	return func() tea.Msg {
+		text := originalText(indexDir(), s.file, h.anchor.off, h.anchor.ord)
+		if text == "" {
+			text = h.anchor.text // the index moved on: the folded text still says where
+		}
+		content, line := renderAnchored(&s, h.anchor, text, terms, width)
+		return previewMsg{key: key, rendered: rendered{content: content, anchor: line}}
 	}
 }
 
@@ -200,6 +219,143 @@ func wrapText(text string, width int) string {
 		}, l)
 	}
 	return ansi.Wrap(strings.Join(lines, "\n"), width, "")
+}
+
+// ---- a content search hit ----
+
+const (
+	anchorTurns  = 20                   // turns shown on each side of the one that matched
+	anchorWindow = previewTailBytes / 2 // bytes read on each side of it, at most
+)
+
+// lineAt is a transcript line and where it starts.
+type lineAt struct {
+	off  int64
+	data []byte
+}
+
+// readAround reads the lines within anchorWindow bytes of the line at off,
+// that line included, and reports whether anything was left out on each
+// side. Seeking back lands mid-line, so the partial line is dropped; when
+// that line runs past off (one huge line before the anchor), reading starts
+// at off itself.
+func readAround(file string, off int64) (lines []lineAt, cutBefore, cutAfter bool, err error) {
+	f, err := os.Open(file)
+	if err != nil {
+		return nil, false, false, err
+	}
+	defer f.Close()
+	start := max(0, off-anchorWindow)
+	if _, err := f.Seek(start, io.SeekStart); err != nil {
+		return nil, false, false, err
+	}
+	br := bufio.NewReaderSize(f, 256*1024)
+	pos := start
+	if start > 0 {
+		partial, _ := br.ReadBytes('\n')
+		pos += int64(len(partial))
+		cutBefore = true
+		if pos > off {
+			if _, err := f.Seek(off, io.SeekStart); err != nil {
+				return nil, false, false, err
+			}
+			br.Reset(f)
+			pos = off
+		}
+	}
+	for {
+		if pos > off && pos >= off+anchorWindow {
+			_, perr := br.Peek(1)
+			return lines, cutBefore, perr == nil, nil
+		}
+		line, rerr := br.ReadBytes('\n')
+		if len(line) > 0 {
+			lines = append(lines, lineAt{off: pos, data: line})
+			pos += int64(len(line))
+		}
+		if rerr != nil {
+			return lines, cutBefore, false, nil
+		}
+	}
+}
+
+// renderAnchored is the conversation around the block a content search
+// anchored on: up to anchorTurns turns on each side, read from the
+// transcript, and the anchor itself painted from the index text, which shows
+// what the turns of the transcript cannot: a tool block (only its URLs, keys
+// and PR numbers), the right one of two blocks in a line, and a long turn
+// clipped around the match instead of from its start. The terms are marked.
+// It returns the content and the line the anchor starts on.
+func renderAnchored(s *session, anchor record, text string, terms []string, width int) (string, int) {
+	lines, cutBefore, cutAfter, err := readAround(s.file, anchor.off)
+	if err != nil {
+		return errorBlock(err.Error(), width), -1
+	}
+	var before, after []turn
+	for _, l := range lines {
+		for _, b := range lineBlocks(l.data) {
+			if b.kind == 't' || (l.off == anchor.off && b.ord == anchor.ord) {
+				continue
+			}
+			t := turn{user: b.kind == 'u', text: clip(b.text)}
+			if l.off < anchor.off || (l.off == anchor.off && b.ord < anchor.ord) {
+				before = append(before, t)
+			} else {
+				after = append(after, t)
+			}
+		}
+	}
+	if len(before) > anchorTurns {
+		before, cutBefore = before[len(before)-anchorTurns:], true
+	}
+	if len(after) > anchorTurns {
+		after, cutAfter = after[:anchorTurns], true
+	}
+
+	var b strings.Builder
+	if cutBefore {
+		b.WriteString(stDim.Render("… earlier turns left out") + "\n\n")
+	}
+	for _, t := range before {
+		b.WriteString(renderTurn(t, width) + "\n\n")
+	}
+	line := strings.Count(b.String(), "\n")
+	b.WriteString(renderHit(anchor.kind, text, terms, width))
+	for _, t := range after {
+		b.WriteString("\n\n" + renderTurn(t, width))
+	}
+	if cutAfter {
+		b.WriteString("\n\n" + stDim.Render("… later turns left out"))
+	}
+	return b.String(), line
+}
+
+// renderTurn is one turn as the preview shows it.
+func renderTurn(t turn, width int) string {
+	if t.user {
+		return styleLines(wrapText("❯ "+t.text, width), stUser.Render)
+	}
+	return wrapText(t.text, width)
+}
+
+// renderHit is the block a search matched, from its index text: a turn of
+// the user or of the assistant, or a tool block's tokens, dimmed. A long one
+// is clipped around its first match. Every line marks the terms in it
+// (highlight.go), over the style the turn already has.
+func renderHit(kind byte, text string, terms []string, width int) string {
+	text = excerpt(text, terms, previewTurnRunes)
+	base := lipgloss.NewStyle()
+	switch kind {
+	case 'u':
+		text, base = "❯ "+text, stUser
+	case 't':
+		text, base = "tool: "+text, stDim
+	}
+	lines := strings.Split(wrapText(text, width), "\n")
+	for i, l := range lines {
+		lines[i] = highlight(l, termSpans(l, terms), base)
+	}
+	return strings.Join(lines, "\n")
 }
 
 // styleLines styles a block line by line: lipgloss pads a multi-line block to
